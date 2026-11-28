@@ -1,0 +1,68 @@
+# Artifacts
+
+Every artifact has a stable `id`. The same `id` means the same kind of
+evidence on Windows and on Linux, even when the command behind it differs.
+This is what lets an analyst compare two collections side by side.
+
+Artifacts are collected in **order of volatility**: what disappears first
+(processes, network state) is collected first; what persists on disk (logs,
+configuration) comes last.
+
+Status of each artifact: **planned** until a collector implements it.
+
+## context
+
+| id | Why it matters | Windows source | Linux source | Status |
+|---|---|---|---|---|
+| `system_time` | Anchors the timeline; detects clock skew | `Get-Date`, `Get-TimeZone` | `date -u`, `timedatectl` | planned |
+| `os_info` | OS version decides which artifacts exist | `Get-CimInstance Win32_OperatingSystem` | `uname -a`, `/etc/os-release` | planned |
+| `uptime` | A recent reboot may have wiped volatile evidence | `LastBootUpTime` | `/proc/uptime` | planned |
+
+## volatile
+
+| id | Why it matters | Windows source | Linux source | Status |
+|---|---|---|---|---|
+| `process_list` | Malware running now; parent/child anomalies | `Win32_Process` (command line, parent PID, path) | `ps -eo ...` | planned |
+| `process_executables` | Hash and path of each running binary; on Linux, binaries deleted from disk or run from `memfd:` (fileless execution) | `Get-FileHash` on process paths | `/proc/<pid>/exe` | planned |
+| `network_connections` | Command-and-control and lateral movement | `Get-NetTCPConnection`, `Get-NetUDPEndpoint` | `ss -tunap` | planned |
+| `network_config` | Interfaces, routes, neighbours | `Get-NetIPConfiguration`, `Get-NetNeighbor` | `ip addr`, `ip route`, `ip neigh` | planned |
+| `dns_cache` | Recently resolved domains | `Get-DnsClientCache` | not standard (skipped) | planned |
+| `logged_on_sessions` | Who is connected, and from where | `quser` / `Win32_LogonSession` | `who`, `w` | planned |
+
+## persistence
+
+| id | Why it matters | Windows source | Linux source | Status |
+|---|---|---|---|---|
+| `services` | Malicious services survive reboots | `Win32_Service` | `systemctl list-unit-files`, unit files | planned |
+| `scheduled_tasks` | Scheduled re-execution | `Get-ScheduledTask` | crontabs, systemd timers, `at` | planned |
+| `autostart_entries` | Run at logon | Run/RunOnce keys, Startup folders | shell profiles (`/etc/profile.d`, `~/.bashrc`) | planned |
+| `preload_hooks` | Library injection into every process | AppInit_DLLs | `/etc/ld.so.preload` | planned |
+
+## accounts
+
+| id | Why it matters | Windows source | Linux source | Status |
+|---|---|---|---|---|
+| `local_users` | Accounts created by an attacker | `Get-LocalUser` | `/etc/passwd` | planned |
+| `privileged_members` | Who holds admin rights | `Get-LocalGroupMember Administrators` | `sudo` / `wheel` groups, `/etc/sudoers*` | planned |
+| `ssh_authorized_keys` | Backdoor access by key | OpenSSH `authorized_keys` if present | `~/.ssh/authorized_keys` | planned |
+
+## history
+
+| id | Why it matters | Windows source | Linux source | Status |
+|---|---|---|---|---|
+| `shell_history` | What was typed | PSReadLine `ConsoleHost_history.txt` per user | `~/.bash_history` etc. per user | planned |
+
+## logs
+
+| id | Why it matters | Windows source | Linux source | Status |
+|---|---|---|---|---|
+| `auth_logs` | Logons, privilege use | `Security.evtx` (`wevtutil epl`) | `auth.log` / `secure`, `journalctl` | planned |
+| `system_logs` | Service installs, crashes | `System.evtx` | `journalctl` | planned |
+| `sysmon_logs` | Process, network and file telemetry | `Microsoft-Windows-Sysmon/Operational` | not applicable (skipped) | planned |
+| `powershell_logs` | Script block logging | `Microsoft-Windows-PowerShell/Operational` | not applicable (skipped) | planned |
+
+## files
+
+| id | Why it matters | Windows source | Linux source | Status |
+|---|---|---|---|---|
+| `staging_dirs_listing` | Common drop locations for tools | `%TEMP%`, `C:\Users\Public` | `/tmp`, `/var/tmp`, `/dev/shm` | planned |

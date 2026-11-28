@@ -1,0 +1,10 @@
+# Normalise line endings in the repository.
+* text=auto
+
+# Bash fails on CRLF line endings, so shell scripts must always use LF.
+*.sh text eol=lf
+
+# Windows PowerShell 5.1 is the Windows target; keep its scripts in CRLF.
+*.ps1 text eol=crlf
+*.psm1 text eol=crlf
+*.psd1 text eol=crlf

@@ -1,0 +1,124 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "snapwitness collection manifest",
+  "description": "Describes one live-response collection. Both the Windows and the Linux collectors must produce a manifest that validates against this schema, so an analyst can read either output the same way.",
+  "type": "object",
+  "required": ["schema_version", "tool", "collection", "host", "artifacts"],
+  "additionalProperties": false,
+  "properties": {
+    "schema_version": {
+      "description": "Version of this schema. Bump the major number on breaking changes.",
+      "const": "1.0"
+    },
+    "tool": {
+      "type": "object",
+      "required": ["name", "version", "platform"],
+      "additionalProperties": false,
+      "properties": {
+        "name": { "const": "snapwitness" },
+        "version": { "type": "string", "pattern": "^\\d+\\.\\d+\\.\\d+" },
+        "platform": {
+          "description": "Which collector produced this manifest.",
+          "enum": ["windows", "linux"]
+        }
+      }
+    },
+    "collection": {
+      "type": "object",
+      "required": ["id", "started_utc", "finished_utc", "operator", "privileged", "mode"],
+      "additionalProperties": false,
+      "properties": {
+        "id": {
+          "description": "Unique identifier of this collection run (UUID).",
+          "type": "string",
+          "pattern": "^[0-9a-fA-F-]{36}$"
+        },
+        "started_utc": { "$ref": "#/$defs/utc_timestamp" },
+        "finished_utc": { "$ref": "#/$defs/utc_timestamp" },
+        "operator": {
+          "description": "Account that ran the collector, as reported by the OS.",
+          "type": "string"
+        },
+        "privileged": {
+          "description": "True if the collector ran as Administrator or root.",
+          "type": "boolean"
+        },
+        "mode": {
+          "description": "'full' when privileged, 'degraded' otherwise: some artifacts will be missing and are reported with status 'error' or 'skipped'.",
+          "enum": ["full", "degraded"]
+        }
+      }
+    },
+    "host": {
+      "type": "object",
+      "required": ["hostname", "os_family", "os_version", "timezone"],
+      "additionalProperties": false,
+      "properties": {
+        "hostname": { "type": "string" },
+        "os_family": { "enum": ["windows", "linux"] },
+        "os_version": { "type": "string" },
+        "timezone": {
+          "description": "Local timezone of the host, recorded so local timestamps found in artifacts can be converted to UTC.",
+          "type": "string"
+        },
+        "boot_time_utc": { "$ref": "#/$defs/utc_timestamp" }
+      }
+    },
+    "artifacts": {
+      "type": "array",
+      "items": { "$ref": "#/$defs/artifact" }
+    }
+  },
+  "$defs": {
+    "utc_timestamp": {
+      "description": "ISO 8601 timestamp in UTC, always with the 'Z' suffix.",
+      "type": "string",
+      "pattern": "^\\d{4}-\\d{2}-\\d{2}T\\d{2}:\\d{2}:\\d{2}(\\.\\d+)?Z$"
+    },
+    "artifact": {
+      "type": "object",
+      "required": ["id", "category", "command", "status", "started_utc", "finished_utc"],
+      "additionalProperties": false,
+      "properties": {
+        "id": {
+          "description": "Stable identifier. The same id means the same kind of evidence on both platforms (see docs/ARTIFACTS.md).",
+          "type": "string",
+          "pattern": "^[a-z][a-z0-9_]*$"
+        },
+        "category": {
+          "enum": ["context", "volatile", "persistence", "accounts", "history", "logs", "files"]
+        },
+        "command": {
+          "description": "Exact command or API call used, so the collection can be reproduced and challenged.",
+          "type": "string"
+        },
+        "output_path": {
+          "description": "Path of the output file, relative to the collection folder. Null if nothing was written.",
+          "type": ["string", "null"]
+        },
+        "sha256": {
+          "description": "SHA-256 of the output file, computed right after it was written.",
+          "type": ["string", "null"],
+          "pattern": "^[0-9a-f]{64}$"
+        },
+        "size_bytes": { "type": ["integer", "null"], "minimum": 0 },
+        "started_utc": { "$ref": "#/$defs/utc_timestamp" },
+        "finished_utc": { "$ref": "#/$defs/utc_timestamp" },
+        "status": {
+          "description": "'ok': collected. 'error': attempted and failed. 'skipped': not attempted (e.g. source absent on this host).",
+          "enum": ["ok", "error", "skipped"]
+        },
+        "exit_code": { "type": ["integer", "null"] },
+        "error": { "type": ["string", "null"] }
+      },
+      "if": { "properties": { "status": { "const": "ok" } } },
+      "then": {
+        "required": ["output_path", "sha256", "size_bytes"],
+        "properties": {
+          "output_path": { "type": "string" },
+          "sha256": { "type": "string" }
+        }
+      }
+    }
+  }
+}

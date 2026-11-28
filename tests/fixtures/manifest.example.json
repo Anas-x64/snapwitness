@@ -1,0 +1,47 @@
+{
+  "schema_version": "1.0",
+  "tool": { "name": "snapwitness", "version": "0.1.0", "platform": "linux" },
+  "collection": {
+    "id": "3f2b7c1e-8a4d-4f6b-9c2e-1d5a7b8c9e0f",
+    "started_utc": "2026-11-28T17:02:11Z",
+    "finished_utc": "2026-11-28T17:02:49Z",
+    "operator": "root",
+    "privileged": true,
+    "mode": "full"
+  },
+  "host": {
+    "hostname": "lab-ubuntu",
+    "os_family": "linux",
+    "os_version": "Ubuntu 24.04.1 LTS",
+    "timezone": "Europe/Paris",
+    "boot_time_utc": "2026-11-28T08:15:03Z"
+  },
+  "artifacts": [
+    {
+      "id": "process_list",
+      "category": "volatile",
+      "command": "ps -eo pid,ppid,user,lstart,args --no-headers",
+      "output_path": "volatile/process_list.txt",
+      "sha256": "9f86d081884c7d659a2feaa0c55ad015a3bf4f1b2b0b822cd15d6c15b0f00a08",
+      "size_bytes": 18234,
+      "started_utc": "2026-11-28T17:02:12Z",
+      "finished_utc": "2026-11-28T17:02:12Z",
+      "status": "ok",
+      "exit_code": 0,
+      "error": null
+    },
+    {
+      "id": "dns_cache",
+      "category": "volatile",
+      "command": "none",
+      "output_path": null,
+      "sha256": null,
+      "size_bytes": null,
+      "started_utc": "2026-11-28T17:02:13Z",
+      "finished_utc": "2026-11-28T17:02:13Z",
+      "status": "skipped",
+      "exit_code": null,
+      "error": "No standard DNS cache on this platform"
+    }
+  ]
+}
