@@ -25,18 +25,16 @@ param(
     [string]$OutputPath = (Get-Location).Path
 )
 
-# Catch typos and uninitialised variables early: a silent bug in an
-# evidence collector means silently missing evidence.
 Set-StrictMode -Version Latest
 
-$ToolVersion = '0.1.0'
+$script:ToolVersion = '0.1.0'
 
 #region Helpers
 
 function Get-UtcTimestamp {
-    # ISO 8601 in UTC with the 'Z' suffix, as required by the manifest schema.
-    # 'o' would give 7 fractional digits; seconds are enough for a timeline.
-    return [DateTime]::UtcNow.ToString('yyyy-MM-ddTHH:mm:ssZ')
+    param([DateTime]$Date = [DateTime]::UtcNow)
+    # ISO 8601 in UTC, as required by the manifest schema.
+    return $Date.ToUniversalTime().ToString('yyyy-MM-ddTHH:mm:ssZ')
 }
 
 function Test-IsAdministrator {
@@ -50,12 +48,10 @@ function Write-CollectionLog {
         [Parameter(Mandatory)][string]$Message,
         [ValidateSet('INFO', 'WARN', 'ERROR')][string]$Level = 'INFO'
     )
-    # One entry per line, so the log stays easy to parse with grep or
-    # Select-String. Some Windows error messages contain line breaks.
+    # Some Windows error messages contain line breaks: keep one entry per line.
     $singleLine = $Message -replace '\s*[\r\n]+\s*', ' '
     $line = '{0} [{1}] {2}' -f (Get-UtcTimestamp), $Level, $singleLine
-    # Add-Content defaults to the ANSI code page on Windows PowerShell 5.1:
-    # force UTF-8 so non-ASCII paths and user names are kept intact.
+    # Add-Content defaults to ANSI on PowerShell 5.1.
     Add-Content -LiteralPath $script:LogFile -Value $line -Encoding UTF8
     Write-Verbose $line
 }
@@ -65,32 +61,27 @@ function Write-Utf8File {
         [Parameter(Mandatory)][string]$Path,
         [Parameter(Mandatory)][AllowEmptyString()][string]$Content
     )
-    # Out-File and Set-Content on Windows PowerShell 5.1 write UTF-16 or ANSI
-    # depending on the cmdlet. Write UTF-8 without BOM explicitly so that the
-    # output reads the same on any tool and any platform.
+    # Out-File writes UTF-16 and Set-Content writes ANSI on PowerShell 5.1,
+    # so write UTF-8 without BOM ourselves.
     $utf8NoBom = New-Object System.Text.UTF8Encoding($false)
     [System.IO.File]::WriteAllText($Path, $Content, $utf8NoBom)
 }
 
 function Get-Sha256 {
     param([Parameter(Mandatory)][string]$Path)
-    # The schema expects lowercase hex, like sha256sum on Linux.
+    # Lowercase hex, like sha256sum on Linux.
     return (Get-FileHash -LiteralPath $Path -Algorithm SHA256).Hash.ToLowerInvariant()
 }
 
+# Runs one collection step and records it in the manifest. A failing step
+# is logged and the collection carries on.
 function Save-Artifact {
-    <#
-        Runs one collection step and records it in the manifest, whatever
-        happens. A failed step is logged with its error and the collection
-        moves on: 90% of the evidence is better than none.
-    #>
     param(
         [Parameter(Mandatory)][string]$Id,
         [Parameter(Mandatory)]
         [ValidateSet('context', 'volatile', 'persistence', 'accounts', 'history', 'logs', 'files')]
         [string]$Category,
-        # Human-readable description of what runs, stored in the manifest so
-        # that the collection can be reproduced and challenged.
+        # What runs, written to the manifest so the collection can be reproduced.
         [Parameter(Mandatory)][string]$Command,
         [Parameter(Mandatory)][scriptblock]$Collect
     )
@@ -111,13 +102,12 @@ function Save-Artifact {
 
     try {
         # Turn non-terminating errors (e.g. "access denied" on one item)
-        # into exceptions, so they are caught and reported below.
+        # into exceptions, so the catch block below reports them.
         $ErrorActionPreference = 'Stop'
 
         $records = & $Collect
 
-        # Every JSON artifact is an array of records, even with zero or one
-        # record, so that an analyst can always parse it the same way.
+        # Always an array, even with zero or one record.
         $json = ConvertTo-Json -InputObject @($records) -Depth 4
 
         $relativePath = '{0}/{1}.json' -f $Category, $Id
@@ -135,9 +125,10 @@ function Save-Artifact {
         Write-CollectionLog "Collected $Id"
     }
     catch {
+        $message = $_.Exception.Message
         $entry.status = 'error'
-        $entry.error = $_.Exception.Message
-        Write-CollectionLog "Failed to collect ${Id}: $($_.Exception.Message)" -Level ERROR
+        $entry.error = $message
+        Write-CollectionLog "Failed to collect ${Id}: $message" -Level ERROR
     }
 
     $entry.finished_utc = Get-UtcTimestamp
@@ -148,7 +139,6 @@ function Get-HostInfo {
     $info = [ordered]@{
         hostname      = $env:COMPUTERNAME
         os_family     = 'windows'
-        # Fallback if CIM is unavailable; replaced below when it works.
         os_version    = [Environment]::OSVersion.VersionString
         timezone      = [TimeZoneInfo]::Local.Id
         boot_time_utc = $null
@@ -156,7 +146,7 @@ function Get-HostInfo {
     try {
         $os = Get-CimInstance -ClassName Win32_OperatingSystem -ErrorAction Stop
         $info.os_version = '{0} {1}' -f $os.Caption, $os.Version
-        $info.boot_time_utc = $os.LastBootUpTime.ToUniversalTime().ToString('yyyy-MM-ddTHH:mm:ssZ')
+        $info.boot_time_utc = Get-UtcTimestamp -Date $os.LastBootUpTime
     }
     catch {
         Write-CollectionLog "Could not query Win32_OperatingSystem: $($_.Exception.Message)" -Level WARN
@@ -167,18 +157,23 @@ function Get-HostInfo {
 }
 
 function Write-Manifest {
-    param([Parameter(Mandatory)][string]$FinishedUtc)
+    param(
+        [Parameter(Mandatory)][string]$StartedUtc,
+        [Parameter(Mandatory)][string]$FinishedUtc,
+        [Parameter(Mandatory)][bool]$Privileged,
+        [Parameter(Mandatory)][string]$Mode
+    )
 
     $manifest = [ordered]@{
         schema_version = '1.0'
-        tool           = [ordered]@{ name = 'snapwitness'; version = $ToolVersion; platform = 'windows' }
+        tool           = [ordered]@{ name = 'snapwitness'; version = $script:ToolVersion; platform = 'windows' }
         collection     = [ordered]@{
             id           = [guid]::NewGuid().ToString()
-            started_utc  = $startedUtc
+            started_utc  = $StartedUtc
             finished_utc = $FinishedUtc
             operator     = "$env:USERDOMAIN\$env:USERNAME"
-            privileged   = $isAdmin
-            mode         = $mode
+            privileged   = $Privileged
+            mode         = $Mode
         }
         host           = Get-HostInfo
         artifacts      = $script:Artifacts.ToArray()
@@ -187,9 +182,8 @@ function Write-Manifest {
     $manifestPath = Join-Path -Path $script:CollectionRoot -ChildPath 'manifest.json'
     Write-Utf8File -Path $manifestPath -Content (ConvertTo-Json -InputObject $manifest -Depth 6)
 
-    # A file cannot contain its own hash, so the manifest hash goes into a
-    # separate file, in the format of sha256sum so that `sha256sum -c`
-    # can check it on Linux.
+    # The manifest cannot contain its own hash. sha256sum format, so that
+    # `sha256sum -c manifest.sha256` works on Linux.
     $hashLine = '{0}  manifest.json' -f (Get-Sha256 -Path $manifestPath)
     Write-Utf8File -Path (Join-Path -Path $script:CollectionRoot -ChildPath 'manifest.sha256') -Content "$hashLine`n"
 }
@@ -201,24 +195,21 @@ function Write-Manifest {
 $isAdmin = Test-IsAdministrator
 $mode = if ($isAdmin) { 'full' } else { 'degraded' }
 
-# One folder per run, named after the host and the UTC start time, so that
-# several collections never overwrite each other.
-# Read the clock once so the folder name and the manifest agree.
+# Read the clock once, so the folder name and the manifest agree.
 $startTime = [DateTime]::UtcNow
-$startedUtc = $startTime.ToString('yyyy-MM-ddTHH:mm:ssZ')
+$startedUtc = Get-UtcTimestamp -Date $startTime
 $folderName = '{0}_{1}' -f $env:COMPUTERNAME, $startTime.ToString('yyyyMMddTHHmmssZ')
-$CollectionRoot = Join-Path -Path $OutputPath -ChildPath $folderName
 
-if (Test-Path -LiteralPath $CollectionRoot) {
-    throw "Output folder already exists: $CollectionRoot"
+$script:CollectionRoot = Join-Path -Path $OutputPath -ChildPath $folderName
+if (Test-Path -LiteralPath $script:CollectionRoot) {
+    throw "Output folder already exists: $script:CollectionRoot"
 }
-New-Item -ItemType Directory -Path $CollectionRoot | Out-Null
+New-Item -ItemType Directory -Path $script:CollectionRoot | Out-Null
 
-$script:CollectionRoot = $CollectionRoot
-$script:LogFile = Join-Path -Path $CollectionRoot -ChildPath 'collection.log'
+$script:LogFile = Join-Path -Path $script:CollectionRoot -ChildPath 'collection.log'
 $script:Artifacts = New-Object System.Collections.Generic.List[object]
 
-Write-CollectionLog "snapwitness $ToolVersion started on $env:COMPUTERNAME"
+Write-CollectionLog "snapwitness $script:ToolVersion started on $env:COMPUTERNAME"
 Write-CollectionLog "Operator: $env:USERDOMAIN\$env:USERNAME, mode: $mode"
 if (-not $isAdmin) {
     Write-CollectionLog 'Not running as Administrator: some artifacts will be missing.' -Level WARN
@@ -228,26 +219,23 @@ if (-not $isAdmin) {
 
 #region Collection
 # Ordered by volatility: what disappears first is collected first.
-# See docs/ARTIFACTS.md for the reason behind each artifact.
 
 Save-Artifact -Id 'system_time' -Category 'context' -Command 'Get-Date; [TimeZoneInfo]::Local' -Collect {
-    # Lets the analyst check the host clock against a reference clock and
-    # convert local timestamps found in other artifacts to UTC.
     $now = Get-Date
     $timeZone = [TimeZoneInfo]::Local
-    # Dates are formatted as strings here: ConvertTo-Json on Windows
-    # PowerShell 5.1 would turn a DateTime into "\/Date(...)\/".
+    # Format dates ourselves: ConvertTo-Json on PowerShell 5.1 would write
+    # a DateTime as "\/Date(...)\/".
     [pscustomobject][ordered]@{
-        local_time       = $now.ToString('yyyy-MM-ddTHH:mm:ss.fffzzz')
-        utc_time         = $now.ToUniversalTime().ToString('yyyy-MM-ddTHH:mm:ss.fffZ')
-        timezone_id      = $timeZone.Id
-        utc_offset       = $timeZone.GetUtcOffset($now).ToString()
-        daylight_saving  = $timeZone.IsDaylightSavingTime($now)
+        local_time      = $now.ToString('yyyy-MM-ddTHH:mm:ss.fffzzz')
+        utc_time        = $now.ToUniversalTime().ToString('yyyy-MM-ddTHH:mm:ss.fffZ')
+        timezone_id     = $timeZone.Id
+        utc_offset      = $timeZone.GetUtcOffset($now).ToString()
+        daylight_saving = $timeZone.IsDaylightSavingTime($now)
     }
 }
 
 #endregion
 
 Write-CollectionLog 'Collection finished'
-Write-Manifest -FinishedUtc (Get-UtcTimestamp)
-Write-Output $CollectionRoot
+Write-Manifest -StartedUtc $startedUtc -FinishedUtc (Get-UtcTimestamp) -Privileged $isAdmin -Mode $mode
+Write-Output $script:CollectionRoot
