@@ -8,13 +8,14 @@ Artifacts are collected in **order of volatility**: what disappears first
 (processes, network state) is collected first; what persists on disk (logs,
 configuration) comes last.
 
-Status of each artifact: **planned** until a collector implements it.
+Status of each artifact: **planned** until a collector implements it, then
+the platforms where it is implemented.
 
 ## context
 
 | id | Why it matters | Windows source | Linux source | Status |
 |---|---|---|---|---|
-| `system_time` | Anchors the timeline; detects clock skew | `Get-Date`, `Get-TimeZone` | `date -u`, `timedatectl` | planned |
+| `system_time` | Anchors the timeline; detects clock skew | `Get-Date`, `[TimeZoneInfo]::Local` | `date -u`, `timedatectl` | windows |
 | `os_info` | OS version decides which artifacts exist | `Get-CimInstance Win32_OperatingSystem` | `uname -a`, `/etc/os-release` | planned |
 | `uptime` | A recent reboot may have wiped volatile evidence | `LastBootUpTime` | `/proc/uptime` | planned |
 

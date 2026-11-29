@@ -3,8 +3,21 @@
 Live-response evidence collection for Windows and Linux, with a single
 verifiable output format.
 
-> **Status: early development.** The output format is defined; the
-> collectors are not written yet.
+> **Status: early development.** The Windows collector writes a valid
+> manifest but only collects the system time so far. The Linux collector is
+> not written yet. See [`docs/ARTIFACTS.md`](docs/ARTIFACTS.md) for progress.
+
+## Usage (Windows)
+
+Run from an elevated PowerShell prompt for a full collection:
+
+```powershell
+powershell.exe -ExecutionPolicy Bypass -File .\windows\Invoke-SnapWitness.ps1 -OutputPath E:\cases
+```
+
+Without Administrator rights the collection runs in degraded mode and
+reports what it could not collect. The script prints the path of the
+collection folder when it finishes.
 
 ## Why
 
