@@ -464,6 +464,106 @@ Save-Artifact -Id 'logged_on_sessions' -Category 'volatile' -Command 'Get-CimIns
     }
 }
 
+Save-Artifact -Id 'services' -Category 'persistence' -Command 'Get-CimInstance Win32_Service; ServiceDll registry values' -Collect {
+    foreach ($service in Get-CimInstance -ClassName Win32_Service) {
+        # Services hosted by svchost.exe all share the same binary path: the
+        # code that actually runs is the DLL named in the registry.
+        $serviceDll = $null
+        $parametersKey = "HKLM:\SYSTEM\CurrentControlSet\Services\$($service.Name)\Parameters"
+        try {
+            if (Test-Path -LiteralPath $parametersKey) {
+                $serviceDll = (Get-Item -LiteralPath $parametersKey).GetValue('ServiceDll', $null, 'DoNotExpandEnvironmentNames')
+            }
+        }
+        catch {
+            Add-ArtifactWarning "Could not read ServiceDll of $($service.Name): $($_.Exception.Message)"
+        }
+        [pscustomobject][ordered]@{
+            name         = $service.Name
+            display_name = $service.DisplayName
+            state        = $service.State
+            start_mode   = $service.StartMode
+            binary_path  = $service.PathName
+            service_dll  = $serviceDll
+            account      = $service.StartName
+            pid          = $service.ProcessId
+        }
+    }
+}
+
+Save-Artifact -Id 'scheduled_tasks' -Category 'persistence' -Command 'Get-ScheduledTask' -Collect {
+    foreach ($task in Get-ScheduledTask) {
+        $actions = foreach ($action in $task.Actions) {
+            $execute = Get-PropertyValue $action 'Execute'
+            if ($execute) {
+                ('{0} {1}' -f $execute, (Get-PropertyValue $action 'Arguments')).Trim()
+            }
+            else {
+                # COM handler actions run a registered COM class, not a program.
+                'COM handler {0}' -f (Get-PropertyValue $action 'ClassId')
+            }
+        }
+        # e.g. MSFT_TaskLogonTrigger -> Logon
+        $triggers = foreach ($trigger in $task.Triggers) {
+            $trigger.CimClass.CimClassName -replace '^MSFT_Task|Trigger$', ''
+        }
+        [pscustomobject][ordered]@{
+            path      = $task.TaskPath
+            name      = $task.TaskName
+            state     = ConvertTo-Text $task.State
+            author    = $task.Author
+            run_as    = Get-PropertyValue $task.Principal 'UserId'
+            run_level = ConvertTo-Text (Get-PropertyValue $task.Principal 'RunLevel')
+            actions   = @($actions)
+            triggers  = @($triggers)
+        }
+    }
+}
+
+Save-Artifact -Id 'autostart_entries' -Category 'persistence' -Command 'Run/RunOnce registry keys, Winlogon Shell/Userinit, Startup folders' -Collect {
+    $runKeys = @(
+        'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Run'
+        'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\RunOnce'
+        'HKLM:\SOFTWARE\WOW6432Node\Microsoft\Windows\CurrentVersion\Run'
+        'HKLM:\SOFTWARE\WOW6432Node\Microsoft\Windows\CurrentVersion\RunOnce'
+        # Only the operator's own user hive is loaded: other users' Run keys
+        # are not covered.
+        'HKCU:\SOFTWARE\Microsoft\Windows\CurrentVersion\Run'
+        'HKCU:\SOFTWARE\Microsoft\Windows\CurrentVersion\RunOnce'
+    )
+    foreach ($key in $runKeys) {
+        Get-RegistryValueList -Path $key
+    }
+
+    # Shell and Userinit are run at every logon; attackers append to them.
+    Get-RegistryValueList -Path 'HKLM:\SOFTWARE\Microsoft\Windows NT\CurrentVersion\Winlogon' |
+        Where-Object { $_.name -in 'Shell', 'Userinit' }
+
+    foreach ($folder in [Environment]::GetFolderPath('CommonStartup'), [Environment]::GetFolderPath('Startup')) {
+        if (-not (Test-Path -LiteralPath $folder)) { continue }
+        foreach ($file in Get-ChildItem -LiteralPath $folder -File -Force) {
+            [pscustomobject][ordered]@{
+                location = $folder
+                name     = $file.Name
+                value    = $file.FullName
+            }
+        }
+    }
+}
+
+Save-Artifact -Id 'preload_hooks' -Category 'persistence' -Command 'AppInit_DLLs registry values' -Collect {
+    # DLLs listed in AppInit_DLLs are loaded into every process that loads
+    # user32.dll, if LoadAppInit_DLLs is 1.
+    $keys = @(
+        'HKLM:\SOFTWARE\Microsoft\Windows NT\CurrentVersion\Windows'
+        'HKLM:\SOFTWARE\WOW6432Node\Microsoft\Windows NT\CurrentVersion\Windows'
+    )
+    foreach ($key in $keys) {
+        Get-RegistryValueList -Path $key |
+            Where-Object { $_.name -in 'AppInit_DLLs', 'LoadAppInit_DLLs' }
+    }
+}
+
 #endregion
 
 Write-CollectionLog 'Collection finished'

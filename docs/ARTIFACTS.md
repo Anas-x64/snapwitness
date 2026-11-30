@@ -51,10 +51,19 @@ Notes on Windows:
 
 | id | Why it matters | Windows source | Linux source | Status |
 |---|---|---|---|---|
-| `services` | Malicious services survive reboots | `Win32_Service` | `systemctl list-unit-files`, unit files | planned |
-| `scheduled_tasks` | Scheduled re-execution | `Get-ScheduledTask` | crontabs, systemd timers, `at` | planned |
-| `autostart_entries` | Run at logon | Run/RunOnce keys, Startup folders | shell profiles (`/etc/profile.d`, `~/.bashrc`) | planned |
-| `preload_hooks` | Library injection into every process | AppInit_DLLs | `/etc/ld.so.preload` | planned |
+| `services` | Malicious services survive reboots | `Win32_Service`, plus `ServiceDll` for services hosted by svchost | `systemctl list-unit-files`, unit files | windows |
+| `scheduled_tasks` | Scheduled re-execution | `Get-ScheduledTask` | crontabs, systemd timers, `at` | windows |
+| `autostart_entries` | Run at logon | Run/RunOnce keys, Winlogon `Shell`/`Userinit`, Startup folders | shell profiles (`/etc/profile.d`, `~/.bashrc`) | windows |
+| `preload_hooks` | Library injection into every process | `AppInit_DLLs`, `LoadAppInit_DLLs` | `/etc/ld.so.preload` | windows |
+
+Notes on Windows:
+
+- Registry values are kept as stored, with `%VARIABLES%` not expanded.
+- `autostart_entries` only covers the `HKCU` hive of the user running the
+  collector. Other users' Run keys are in their `NTUSER.DAT`, not loaded.
+- Without admin rights, some service registry keys and some scheduled
+  tasks cannot be read. Unreadable items are listed in `collection.log`
+  and the artifact is marked as partial.
 
 ## accounts
 
