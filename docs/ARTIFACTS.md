@@ -23,12 +23,22 @@ the platforms where it is implemented.
 
 | id | Why it matters | Windows source | Linux source | Status |
 |---|---|---|---|---|
-| `process_list` | Malware running now; parent/child anomalies | `Win32_Process` (command line, parent PID, path) | `ps -eo ...` | planned |
-| `process_executables` | Hash and path of each running binary; on Linux, binaries deleted from disk or run from `memfd:` (fileless execution) | `Get-FileHash` on process paths | `/proc/<pid>/exe` | planned |
+| `process_list` | Malware running now; parent/child anomalies | `Win32_Process` (command line, parent PID, path); owner via `Get-Process -IncludeUserName`, admin only | `ps -eo ...` | windows |
+| `process_executables` | Hash, size and signature of each running binary; on Linux, binaries deleted from disk or run from `memfd:` (fileless execution) | `Get-FileHash`, `Get-AuthenticodeSignature` on process paths | `/proc/<pid>/exe` | windows |
 | `network_connections` | Command-and-control and lateral movement | `Get-NetTCPConnection`, `Get-NetUDPEndpoint` | `ss -tunap` | planned |
 | `network_config` | Interfaces, routes, neighbours | `Get-NetIPConfiguration`, `Get-NetNeighbor` | `ip addr`, `ip route`, `ip neigh` | planned |
 | `dns_cache` | Recently resolved domains | `Get-DnsClientCache` | not standard (skipped) | planned |
 | `logged_on_sessions` | Who is connected, and from where | `quser` / `Win32_LogonSession` | `who`, `w` | planned |
+
+Notes on Windows:
+
+- Without admin rights, `executable_path`, `command_line` and `owner` are
+  empty for other users' processes, so `process_executables` only covers
+  the operator's own processes.
+- Store (MSIX/AppX) apps often report `NotSigned`: they are signed at the
+  package level, not with an Authenticode signature on each file. Not an
+  indicator of compromise on its own.
+- `HashMismatch` means the file changed after it was signed. Worth a look.
 
 ## persistence
 

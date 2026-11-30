@@ -32,9 +32,58 @@ $script:ToolVersion = '0.1.0'
 #region Helpers
 
 function Get-UtcTimestamp {
-    param([DateTime]$Date = [DateTime]::UtcNow)
-    # ISO 8601 in UTC, as required by the manifest schema.
+    param([Nullable[DateTime]]$Date = [DateTime]::UtcNow)
+    # ISO 8601 in UTC, as required by the manifest schema. Many sources have
+    # no date for some items (e.g. the System process): keep those null.
+    if ($null -eq $Date) { return $null }
     return $Date.ToUniversalTime().ToString('yyyy-MM-ddTHH:mm:ssZ')
+}
+
+function ConvertTo-Text {
+    param($Value)
+    # Enums would otherwise be written to JSON as numbers.
+    if ($null -eq $Value) { return $null }
+    return $Value.ToString()
+}
+
+function Get-PropertyValue {
+    param($InputObject, [Parameter(Mandatory)][string]$Name)
+    # StrictMode turns a missing property into an error, and some objects
+    # only have some properties (e.g. scheduled task actions).
+    if ($null -eq $InputObject) { return $null }
+    $property = $InputObject.PSObject.Properties[$Name]
+    if ($property) { return $property.Value }
+    return $null
+}
+
+function Add-ArtifactWarning {
+    param([Parameter(Mandatory)][string]$Message)
+    # For items that cannot be read inside an artifact that otherwise works,
+    # e.g. another user's file without admin rights.
+    $script:ArtifactWarnings.Add($Message)
+    Write-CollectionLog $Message -Level WARN
+}
+
+function Get-RegistryValueList {
+    param([Parameter(Mandatory)][string]$Path)
+    if (-not (Test-Path -LiteralPath $Path)) { return }
+    $key = Get-Item -LiteralPath $Path
+    foreach ($name in $key.GetValueNames()) {
+        # Keep %VARIABLES% as stored: expanding them would show the
+        # collector's environment, not what the system will run.
+        $value = $key.GetValue($name, $null, 'DoNotExpandEnvironmentNames')
+        [pscustomobject][ordered]@{
+            location = $Path
+            name     = if ($name) { $name } else { '(default)' }
+            value    = ($value -join ' ')
+        }
+    }
+}
+
+function Get-UserProfilePath {
+    # All local profiles, not only C:\Users\*: profiles can live elsewhere.
+    Get-CimInstance -ClassName Win32_UserProfile -Filter 'Special = False' |
+        ForEach-Object { $_.LocalPath }
 }
 
 function Test-IsAdministrator {
@@ -99,6 +148,7 @@ function Save-Artifact {
         exit_code    = $null
         error        = $null
     }
+    $script:ArtifactWarnings = New-Object System.Collections.Generic.List[string]
 
     try {
         # Turn non-terminating errors (e.g. "access denied" on one item)
@@ -122,6 +172,9 @@ function Save-Artifact {
         $entry.sha256 = Get-Sha256 -Path $fullPath
         $entry.size_bytes = (Get-Item -LiteralPath $fullPath).Length
         $entry.status = 'ok'
+        if ($script:ArtifactWarnings.Count -gt 0) {
+            $entry.error = 'Partial: {0} item(s) could not be read, see collection.log' -f $script:ArtifactWarnings.Count
+        }
         Write-CollectionLog "Collected $Id"
     }
     catch {
@@ -192,8 +245,8 @@ function Write-Manifest {
 
 #region Setup
 
-$isAdmin = Test-IsAdministrator
-$mode = if ($isAdmin) { 'full' } else { 'degraded' }
+$script:IsAdmin = Test-IsAdministrator
+$mode = if ($script:IsAdmin) { 'full' } else { 'degraded' }
 
 # Read the clock once, so the folder name and the manifest agree.
 $startTime = [DateTime]::UtcNow
@@ -208,10 +261,11 @@ New-Item -ItemType Directory -Path $script:CollectionRoot | Out-Null
 
 $script:LogFile = Join-Path -Path $script:CollectionRoot -ChildPath 'collection.log'
 $script:Artifacts = New-Object System.Collections.Generic.List[object]
+$script:ArtifactWarnings = New-Object System.Collections.Generic.List[string]
 
 Write-CollectionLog "snapwitness $script:ToolVersion started on $env:COMPUTERNAME"
 Write-CollectionLog "Operator: $env:USERDOMAIN\$env:USERNAME, mode: $mode"
-if (-not $isAdmin) {
+if (-not $script:IsAdmin) {
     Write-CollectionLog 'Not running as Administrator: some artifacts will be missing.' -Level WARN
 }
 
@@ -234,8 +288,59 @@ Save-Artifact -Id 'system_time' -Category 'context' -Command 'Get-Date; [TimeZon
     }
 }
 
+Save-Artifact -Id 'process_list' -Category 'volatile' -Command 'Get-CimInstance Win32_Process; Get-Process -IncludeUserName (admin only)' -Collect {
+    # Calling GetOwner on each process takes about 30 s on a normal host,
+    # too slow for the most volatile artifact. Get-Process -IncludeUserName
+    # gets all owners at once but needs admin rights; without them owners
+    # stay null.
+    $owners = @{}
+    if ($script:IsAdmin) {
+        foreach ($p in Get-Process -IncludeUserName) { $owners[$p.Id] = $p.UserName }
+    }
+
+    foreach ($process in Get-CimInstance -ClassName Win32_Process) {
+        $owner = $owners[[int]$process.ProcessId]
+        [pscustomobject][ordered]@{
+            pid             = $process.ProcessId
+            ppid            = $process.ParentProcessId
+            name            = $process.Name
+            executable_path = $process.ExecutablePath
+            command_line    = $process.CommandLine
+            created_utc     = Get-UtcTimestamp -Date $process.CreationDate
+            session_id      = $process.SessionId
+            owner           = $owner
+        }
+    }
+}
+
+Save-Artifact -Id 'process_executables' -Category 'volatile' -Command 'Get-FileHash -Algorithm SHA256; Get-AuthenticodeSignature (each running executable)' -Collect {
+    $processesByPath = Get-CimInstance -ClassName Win32_Process |
+        Where-Object { $_.ExecutablePath } |
+        Group-Object -Property ExecutablePath
+
+    foreach ($group in $processesByPath) {
+        $path = $group.Name
+        try {
+            $file = Get-Item -LiteralPath $path
+            $signature = Get-AuthenticodeSignature -LiteralPath $path
+            [pscustomobject][ordered]@{
+                path             = $path
+                pids             = @($group.Group | ForEach-Object { $_.ProcessId })
+                sha256           = Get-Sha256 -Path $path
+                size_bytes       = $file.Length
+                modified_utc     = Get-UtcTimestamp -Date $file.LastWriteTimeUtc
+                signature_status = ConvertTo-Text $signature.Status
+                signer           = Get-PropertyValue $signature.SignerCertificate 'Subject'
+            }
+        }
+        catch {
+            Add-ArtifactWarning "Could not read executable ${path}: $($_.Exception.Message)"
+        }
+    }
+}
+
 #endregion
 
 Write-CollectionLog 'Collection finished'
-Write-Manifest -StartedUtc $startedUtc -FinishedUtc (Get-UtcTimestamp) -Privileged $isAdmin -Mode $mode
+Write-Manifest -StartedUtc $startedUtc -FinishedUtc (Get-UtcTimestamp) -Privileged $script:IsAdmin -Mode $mode
 Write-Output $script:CollectionRoot
