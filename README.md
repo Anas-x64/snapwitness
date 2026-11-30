@@ -3,9 +3,10 @@
 Live-response evidence collection for Windows and Linux, with a single
 verifiable output format.
 
-> **Status: early development.** The Windows collector writes a valid
-> manifest but only collects the system time so far. The Linux collector is
-> not written yet. See [`docs/ARTIFACTS.md`](docs/ARTIFACTS.md) for progress.
+> **Status: early development.** The Windows collector covers processes,
+> network state, sessions, persistence, accounts and shell history. Event
+> logs and file listings are next, then the Linux collector. See
+> [`docs/ARTIFACTS.md`](docs/ARTIFACTS.md) for progress.
 
 ## Usage (Windows)
 
