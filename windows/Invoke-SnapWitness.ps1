@@ -564,6 +564,100 @@ Save-Artifact -Id 'preload_hooks' -Category 'persistence' -Command 'AppInit_DLLs
     }
 }
 
+Save-Artifact -Id 'local_users' -Category 'accounts' -Command 'Get-LocalUser' -Collect {
+    foreach ($user in Get-LocalUser) {
+        [pscustomobject][ordered]@{
+            name                  = $user.Name
+            sid                   = ConvertTo-Text $user.SID
+            enabled               = $user.Enabled
+            description           = $user.Description
+            last_logon_utc        = Get-UtcTimestamp -Date $user.LastLogon
+            password_last_set_utc = Get-UtcTimestamp -Date $user.PasswordLastSet
+            source                = ConvertTo-Text $user.PrincipalSource
+        }
+    }
+}
+
+Save-Artifact -Id 'privileged_members' -Category 'accounts' -Command 'Get-LocalGroupMember (Administrators, Remote Desktop Users, Remote Management Users)' -Collect {
+    # Built-in group SIDs: group names are translated on non-English Windows
+    # ("Administrateurs" in French), SIDs are not.
+    $groupSids = @(
+        'S-1-5-32-544'  # Administrators
+        'S-1-5-32-555'  # Remote Desktop Users
+        'S-1-5-32-580'  # Remote Management Users
+    )
+    foreach ($sid in $groupSids) {
+        try {
+            $group = Get-LocalGroup -SID $sid
+            foreach ($member in Get-LocalGroupMember -Group $group) {
+                [pscustomobject][ordered]@{
+                    group       = $group.Name
+                    group_sid   = $sid
+                    member      = $member.Name
+                    member_sid  = ConvertTo-Text $member.SID
+                    member_type = $member.ObjectClass
+                    source      = ConvertTo-Text $member.PrincipalSource
+                }
+            }
+        }
+        catch {
+            # Get-LocalGroupMember fails on the whole group when one member
+            # is a deleted account (orphaned SID).
+            Add-ArtifactWarning "Could not list members of ${sid}: $($_.Exception.Message)"
+        }
+    }
+}
+
+Save-Artifact -Id 'ssh_authorized_keys' -Category 'accounts' -Command 'Get-Content <profile>\.ssh\authorized_keys; administrators_authorized_keys' -Collect {
+    $files = @(Get-UserProfilePath | ForEach-Object { Join-Path -Path $_ -ChildPath '.ssh\authorized_keys' })
+    # OpenSSH for Windows reads this file instead for members of Administrators.
+    $files += Join-Path -Path $env:ProgramData -ChildPath 'ssh\administrators_authorized_keys'
+
+    foreach ($path in $files) {
+        if (-not (Test-Path -LiteralPath $path)) { continue }
+        try {
+            $lineNumber = 0
+            foreach ($line in Get-Content -LiteralPath $path -Encoding UTF8) {
+                $lineNumber++
+                if (-not $line.Trim() -or $line.TrimStart().StartsWith('#')) { continue }
+                [pscustomobject][ordered]@{
+                    path        = $path
+                    line_number = $lineNumber
+                    key         = $line
+                }
+            }
+        }
+        catch {
+            Add-ArtifactWarning "Could not read ${path}: $($_.Exception.Message)"
+        }
+    }
+}
+
+Save-Artifact -Id 'shell_history' -Category 'history' -Command 'Get-Content <profile>\AppData\Roaming\Microsoft\Windows\PowerShell\PSReadLine\*_history.txt' -Collect {
+    foreach ($profilePath in Get-UserProfilePath) {
+        $folder = Join-Path -Path $profilePath -ChildPath 'AppData\Roaming\Microsoft\Windows\PowerShell\PSReadLine'
+        if (-not (Test-Path -LiteralPath $folder)) { continue }
+        try {
+            # One file per PowerShell host, e.g. ConsoleHost_history.txt and
+            # "Visual Studio Code Host_history.txt".
+            foreach ($file in Get-ChildItem -LiteralPath $folder -Filter '*_history.txt' -File) {
+                $lineNumber = 0
+                foreach ($line in Get-Content -LiteralPath $file.FullName -Encoding UTF8) {
+                    $lineNumber++
+                    [pscustomobject][ordered]@{
+                        path        = $file.FullName
+                        line_number = $lineNumber
+                        command     = $line
+                    }
+                }
+            }
+        }
+        catch {
+            Add-ArtifactWarning "Could not read PowerShell history in ${folder}: $($_.Exception.Message)"
+        }
+    }
+}
+
 #endregion
 
 Write-CollectionLog 'Collection finished'

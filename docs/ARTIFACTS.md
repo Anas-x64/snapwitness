@@ -69,15 +69,25 @@ Notes on Windows:
 
 | id | Why it matters | Windows source | Linux source | Status |
 |---|---|---|---|---|
-| `local_users` | Accounts created by an attacker | `Get-LocalUser` | `/etc/passwd` | planned |
-| `privileged_members` | Who holds admin rights | `Get-LocalGroupMember Administrators` | `sudo` / `wheel` groups, `/etc/sudoers*` | planned |
-| `ssh_authorized_keys` | Backdoor access by key | OpenSSH `authorized_keys` if present | `~/.ssh/authorized_keys` | planned |
+| `local_users` | Accounts created by an attacker | `Get-LocalUser` | `/etc/passwd` | windows |
+| `privileged_members` | Who holds admin or remote access rights | `Get-LocalGroupMember` on Administrators, Remote Desktop Users, Remote Management Users (by SID) | `sudo` / `wheel` groups, `/etc/sudoers*` | windows |
+| `ssh_authorized_keys` | Backdoor access by key | `<profile>\.ssh\authorized_keys`, `administrators_authorized_keys` | `~/.ssh/authorized_keys` | windows |
 
 ## history
 
 | id | Why it matters | Windows source | Linux source | Status |
 |---|---|---|---|---|
-| `shell_history` | What was typed | PSReadLine `ConsoleHost_history.txt` per user | `~/.bash_history` etc. per user | planned |
+| `shell_history` | What was typed | PSReadLine `*_history.txt` per user profile | `~/.bash_history` etc. per user | windows |
+
+Notes on Windows:
+
+- Groups are looked up by their built-in SID, because group names are
+  translated on non-English Windows.
+- Without admin rights, other users' profiles cannot be read, so their
+  SSH keys and PowerShell history are missing. Windows reports these
+  folders as absent rather than denied, so this is not flagged per item.
+- PSReadLine does not save commands that look like they contain secrets
+  (e.g. `password`, `token`), and keeps no timestamps.
 
 ## logs
 
