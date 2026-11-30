@@ -339,6 +339,131 @@ Save-Artifact -Id 'process_executables' -Category 'volatile' -Command 'Get-FileH
     }
 }
 
+Save-Artifact -Id 'network_connections' -Category 'volatile' -Command 'Get-NetTCPConnection; Get-NetUDPEndpoint' -Collect {
+    $processNames = @{}
+    foreach ($p in Get-Process) { $processNames[$p.Id] = $p.ProcessName }
+
+    foreach ($connection in Get-NetTCPConnection) {
+        [pscustomobject][ordered]@{
+            protocol       = 'tcp'
+            local_address  = $connection.LocalAddress
+            local_port     = $connection.LocalPort
+            remote_address = $connection.RemoteAddress
+            remote_port    = $connection.RemotePort
+            state          = ConvertTo-Text $connection.State
+            pid            = $connection.OwningProcess
+            process_name   = $processNames[[int]$connection.OwningProcess]
+            created_utc    = Get-UtcTimestamp -Date (Get-PropertyValue $connection 'CreationTime')
+        }
+    }
+    # UDP has no connection state and no remote end.
+    foreach ($endpoint in Get-NetUDPEndpoint) {
+        [pscustomobject][ordered]@{
+            protocol       = 'udp'
+            local_address  = $endpoint.LocalAddress
+            local_port     = $endpoint.LocalPort
+            remote_address = $null
+            remote_port    = $null
+            state          = $null
+            pid            = $endpoint.OwningProcess
+            process_name   = $processNames[[int]$endpoint.OwningProcess]
+            created_utc    = Get-UtcTimestamp -Date (Get-PropertyValue $endpoint 'CreationTime')
+        }
+    }
+}
+
+Save-Artifact -Id 'network_addresses' -Category 'volatile' -Command 'Get-NetIPAddress; Get-NetAdapter' -Collect {
+    $macByIndex = @{}
+    foreach ($adapter in Get-NetAdapter -IncludeHidden) { $macByIndex[[int]$adapter.ifIndex] = $adapter.MacAddress }
+
+    foreach ($address in Get-NetIPAddress) {
+        [pscustomobject][ordered]@{
+            interface_alias = $address.InterfaceAlias
+            interface_index = $address.InterfaceIndex
+            mac_address     = $macByIndex[[int]$address.InterfaceIndex]
+            address_family  = ConvertTo-Text $address.AddressFamily
+            ip_address      = $address.IPAddress
+            prefix_length   = $address.PrefixLength
+            origin          = ConvertTo-Text $address.PrefixOrigin
+        }
+    }
+}
+
+Save-Artifact -Id 'network_routes' -Category 'volatile' -Command 'Get-NetRoute' -Collect {
+    foreach ($route in Get-NetRoute) {
+        [pscustomobject][ordered]@{
+            destination     = $route.DestinationPrefix
+            next_hop        = $route.NextHop
+            interface_alias = $route.InterfaceAlias
+            metric          = $route.RouteMetric
+            address_family  = ConvertTo-Text $route.AddressFamily
+        }
+    }
+}
+
+Save-Artifact -Id 'network_neighbors' -Category 'volatile' -Command 'Get-NetNeighbor' -Collect {
+    # The ARP / NDP cache: hosts this machine talked to recently on the LAN.
+    foreach ($neighbor in Get-NetNeighbor) {
+        [pscustomobject][ordered]@{
+            ip_address      = $neighbor.IPAddress
+            mac_address     = $neighbor.LinkLayerAddress
+            state           = ConvertTo-Text $neighbor.State
+            interface_alias = $neighbor.InterfaceAlias
+        }
+    }
+}
+
+Save-Artifact -Id 'dns_cache' -Category 'volatile' -Command 'Get-DnsClientCache' -Collect {
+    $cache = @(Get-DnsClientCache)
+    # Recent Windows builds need admin rights to read the cache, and
+    # Get-DnsClientCache then returns nothing instead of failing. An empty
+    # result would wrongly suggest no recent DNS activity.
+    if ($cache.Count -eq 0 -and -not $script:IsAdmin) {
+        throw 'DNS cache returned no entries without admin rights; it may require elevation on this Windows build.'
+    }
+
+    $recordTypes = @{ 1 = 'A'; 2 = 'NS'; 5 = 'CNAME'; 6 = 'SOA'; 12 = 'PTR'; 15 = 'MX'; 16 = 'TXT'; 28 = 'AAAA'; 33 = 'SRV' }
+    foreach ($record in $cache) {
+        $type = [int]$record.Type
+        [pscustomobject][ordered]@{
+            entry       = $record.Entry
+            name        = $record.Name
+            # Keep the number for types missing from the table above.
+            record_type = if ($recordTypes.ContainsKey($type)) { $recordTypes[$type] } else { "$type" }
+            data        = $record.Data
+            ttl_seconds = $record.TimeToLive
+            status      = $record.Status
+        }
+    }
+}
+
+Save-Artifact -Id 'logged_on_sessions' -Category 'volatile' -Command 'Get-CimInstance Win32_LogonSession; Get-CimAssociatedInstance Win32_Account' -Collect {
+    $logonTypes = @{
+        0 = 'System'; 2 = 'Interactive'; 3 = 'Network'; 4 = 'Batch'; 5 = 'Service'
+        7 = 'Unlock'; 8 = 'NetworkCleartext'; 9 = 'NewCredentials'
+        10 = 'RemoteInteractive'; 11 = 'CachedInteractive'
+    }
+    foreach ($session in Get-CimInstance -ClassName Win32_LogonSession) {
+        $user = $null
+        try {
+            $account = Get-CimAssociatedInstance -InputObject $session -ResultClassName Win32_Account |
+                Select-Object -First 1
+            if ($account) { $user = '{0}\{1}' -f $account.Domain, $account.Name }
+        }
+        catch {
+            Add-ArtifactWarning "Could not resolve the user of logon session $($session.LogonId): $($_.Exception.Message)"
+        }
+        $type = [int]$session.LogonType
+        [pscustomobject][ordered]@{
+            logon_id               = $session.LogonId
+            logon_type             = if ($logonTypes.ContainsKey($type)) { $logonTypes[$type] } else { "$type" }
+            user                   = $user
+            authentication_package = $session.AuthenticationPackage
+            started_utc            = Get-UtcTimestamp -Date $session.StartTime
+        }
+    }
+}
+
 #endregion
 
 Write-CollectionLog 'Collection finished'

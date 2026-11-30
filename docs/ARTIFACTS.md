@@ -25,10 +25,12 @@ the platforms where it is implemented.
 |---|---|---|---|---|
 | `process_list` | Malware running now; parent/child anomalies | `Win32_Process` (command line, parent PID, path); owner via `Get-Process -IncludeUserName`, admin only | `ps -eo ...` | windows |
 | `process_executables` | Hash, size and signature of each running binary; on Linux, binaries deleted from disk or run from `memfd:` (fileless execution) | `Get-FileHash`, `Get-AuthenticodeSignature` on process paths | `/proc/<pid>/exe` | windows |
-| `network_connections` | Command-and-control and lateral movement | `Get-NetTCPConnection`, `Get-NetUDPEndpoint` | `ss -tunap` | planned |
-| `network_config` | Interfaces, routes, neighbours | `Get-NetIPConfiguration`, `Get-NetNeighbor` | `ip addr`, `ip route`, `ip neigh` | planned |
-| `dns_cache` | Recently resolved domains | `Get-DnsClientCache` | not standard (skipped) | planned |
-| `logged_on_sessions` | Who is connected, and from where | `quser` / `Win32_LogonSession` | `who`, `w` | planned |
+| `network_connections` | Command-and-control and lateral movement | `Get-NetTCPConnection`, `Get-NetUDPEndpoint` | `ss -tunap` | windows |
+| `network_addresses` | Interfaces, IP and MAC addresses | `Get-NetIPAddress`, `Get-NetAdapter` | `ip addr` | windows |
+| `network_routes` | Unexpected routes or gateways | `Get-NetRoute` | `ip route` | windows |
+| `network_neighbors` | Hosts recently reached on the local network (ARP/NDP cache) | `Get-NetNeighbor` | `ip neigh` | windows |
+| `dns_cache` | Recently resolved domains | `Get-DnsClientCache` | not standard (skipped) | windows |
+| `logged_on_sessions` | Who is logged on, with which logon type | `Win32_LogonSession` + `Win32_Account` | `who`, `w` | windows |
 
 Notes on Windows:
 
@@ -39,6 +41,11 @@ Notes on Windows:
   package level, not with an Authenticode signature on each file. Not an
   indicator of compromise on its own.
 - `HashMismatch` means the file changed after it was signed. Worth a look.
+- Recent Windows builds need admin rights to read the DNS cache, and return
+  an empty cache instead of an error. snapwitness reports `dns_cache` as an
+  error in that case rather than an empty list.
+- `logged_on_sessions` does not show where a remote session comes from.
+  The source address of a logon is in the Security log (event 4624).
 
 ## persistence
 
