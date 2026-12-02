@@ -64,6 +64,23 @@ function Add-ArtifactWarning {
     Write-CollectionLog $Message -Level WARN
 }
 
+function Test-ReadablePath {
+    param([Parameter(Mandatory)][string]$Path)
+    # With $ErrorActionPreference set to Stop, Test-Path throws on "access
+    # denied" instead of returning $false. Report it: a folder we cannot
+    # open is not the same as a folder that does not exist.
+    try {
+        # Assign before returning: Test-Path may output a value and then
+        # throw, and that value would otherwise leak into the result.
+        $exists = Test-Path -LiteralPath $Path
+        return $exists
+    }
+    catch {
+        Add-ArtifactWarning "Could not access ${Path}: $($_.Exception.Message)"
+        return $false
+    }
+}
+
 function Get-RegistryValueList {
     param([Parameter(Mandatory)][string]$Path)
     if (-not (Test-Path -LiteralPath $Path)) { return }
@@ -684,7 +701,7 @@ Save-Artifact -Id 'ssh_authorized_keys' -Category 'accounts' -Command 'Get-Conte
     $files += Join-Path -Path $env:ProgramData -ChildPath 'ssh\administrators_authorized_keys'
 
     foreach ($path in $files) {
-        if (-not (Test-Path -LiteralPath $path)) { continue }
+        if (-not (Test-ReadablePath -Path $path)) { continue }
         try {
             $lineNumber = 0
             foreach ($line in Get-Content -LiteralPath $path -Encoding UTF8) {
@@ -706,7 +723,7 @@ Save-Artifact -Id 'ssh_authorized_keys' -Category 'accounts' -Command 'Get-Conte
 Save-Artifact -Id 'shell_history' -Category 'history' -Command 'Get-Content <profile>\AppData\Roaming\Microsoft\Windows\PowerShell\PSReadLine\*_history.txt' -Collect {
     foreach ($profilePath in Get-UserProfilePath) {
         $folder = Join-Path -Path $profilePath -ChildPath 'AppData\Roaming\Microsoft\Windows\PowerShell\PSReadLine'
-        if (-not (Test-Path -LiteralPath $folder)) { continue }
+        if (-not (Test-ReadablePath -Path $folder)) { continue }
         try {
             # One file per PowerShell host, e.g. ConsoleHost_history.txt and
             # "Visual Studio Code Host_history.txt".
@@ -751,6 +768,47 @@ foreach ($id in $eventLogs.Keys) {
         param($OutputFile)
         $ansi = [System.Text.Encoding]::GetEncoding([Globalization.CultureInfo]::CurrentCulture.TextInfo.ANSICodePage)
         Invoke-NativeCommand -FilePath 'wevtutil.exe' -ArgumentList 'epl', $channel, $OutputFile -OutputEncoding $ansi
+    }
+}
+
+Save-Artifact -Id 'staging_dirs_listing' -Category 'files' -Command 'Get-ChildItem -Recurse -Depth 2 -File -Force (user Temp folders, Windows\Temp, Users\Public)' -Collect {
+    $folders = @(Get-UserProfilePath | ForEach-Object { Join-Path -Path $_ -ChildPath 'AppData\Local\Temp' })
+    $folders += Join-Path -Path $env:SystemRoot -ChildPath 'Temp'
+    $folders += Join-Path -Path $env:SystemDrive -ChildPath 'Users\Public'
+
+    # Hashing every temporary file would be slow; hash what can be run.
+    $runnable = '.exe', '.dll', '.sys', '.scr', '.msi', '.ps1', '.bat', '.cmd', '.vbs', '.js', '.hta', '.lnk'
+    $maxHashSize = 50MB
+
+    foreach ($folder in $folders) {
+        if (-not (Test-ReadablePath -Path $folder)) { continue }
+
+        # Depth 2 keeps the listing short on hosts with huge Temp folders,
+        # and still sees tools unpacked into a subfolder.
+        $listErrors = $null
+        $files = Get-ChildItem -LiteralPath $folder -Recurse -Depth 2 -File -Force -ErrorAction SilentlyContinue -ErrorVariable listErrors
+        foreach ($listError in $listErrors) {
+            Add-ArtifactWarning "Could not list $($listError.TargetObject): $($listError.Exception.Message)"
+        }
+
+        foreach ($file in $files) {
+            # The collection folder itself may be under a Temp folder.
+            if ($file.FullName.StartsWith($script:CollectionRoot, [StringComparison]::OrdinalIgnoreCase)) { continue }
+
+            $sha256 = $null
+            if ($runnable -contains $file.Extension.ToLowerInvariant() -and $file.Length -le $maxHashSize) {
+                try { $sha256 = Get-Sha256 -Path $file.FullName }
+                catch { Add-ArtifactWarning "Could not hash $($file.FullName): $($_.Exception.Message)" }
+            }
+            [pscustomobject][ordered]@{
+                folder       = $folder
+                path         = $file.FullName
+                size_bytes   = $file.Length
+                created_utc  = Get-UtcTimestamp -Date $file.CreationTimeUtc
+                modified_utc = Get-UtcTimestamp -Date $file.LastWriteTimeUtc
+                sha256       = $sha256
+            }
+        }
     }
 }
 

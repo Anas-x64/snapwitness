@@ -84,8 +84,9 @@ Notes on Windows:
 - Groups are looked up by their built-in SID, because group names are
   translated on non-English Windows.
 - Without admin rights, other users' profiles cannot be read, so their
-  SSH keys and PowerShell history are missing. Windows reports these
-  folders as absent rather than denied, so this is not flagged per item.
+  SSH keys and PowerShell history are missing. Folders that are denied
+  are listed in `collection.log`; folders hidden deeper in a profile may
+  simply look absent.
 - PSReadLine does not save commands that look like they contain secrets
   (e.g. `password`, `token`), and keeps no timestamps.
 
@@ -106,4 +107,4 @@ EvtxECmd, Chainsaw, Hayabusa...). They can be large: tens of megabytes each.
 
 | id | Why it matters | Windows source | Linux source | Status |
 |---|---|---|---|---|
-| `staging_dirs_listing` | Common drop locations for tools | `%TEMP%`, `C:\Users\Public` | `/tmp`, `/var/tmp`, `/dev/shm` | planned |
+| `staging_dirs_listing` | Common drop locations for tools | Each profile's `AppData\Local\Temp`, `C:\Windows\Temp`, `C:\Users\Public`; 2 levels deep; SHA-256 of runnable files up to 50 MB | `/tmp`, `/var/tmp`, `/dev/shm` | windows |
