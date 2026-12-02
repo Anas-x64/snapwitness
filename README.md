@@ -3,12 +3,14 @@
 Live-response evidence collection for Windows and Linux, with a single
 verifiable output format.
 
-> **Status: early development.** The Windows collector covers processes,
-> network state, sessions, persistence, accounts and shell history. Event
-> logs and file listings are next, then the Linux collector. See
+> **Status: early development.** The Windows collector covers every
+> artifact in the list. The Linux collector writes a valid manifest but
+> only collects the system time so far. See
 > [`docs/ARTIFACTS.md`](docs/ARTIFACTS.md) for progress.
 
-## Usage (Windows)
+## Usage
+
+### Windows
 
 Run from an elevated PowerShell prompt for a full collection:
 
@@ -16,9 +18,18 @@ Run from an elevated PowerShell prompt for a full collection:
 powershell.exe -ExecutionPolicy Bypass -File .\windows\Invoke-SnapWitness.ps1 -OutputPath E:\cases
 ```
 
-Without Administrator rights the collection runs in degraded mode and
-reports what it could not collect. The script prints the path of the
-collection folder when it finishes.
+### Linux
+
+Run as root for a full collection. Needs Bash 4 and the usual GNU tools
+(`date`, `sha256sum`, `stat`):
+
+```sh
+sudo ./linux/snapwitness.sh -o /mnt/usb/cases
+```
+
+On both platforms, without admin or root rights the collection runs in
+degraded mode and reports what it could not collect. The script prints the
+path of the collection folder when it finishes.
 
 ## Why
 
