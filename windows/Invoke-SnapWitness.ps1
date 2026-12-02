@@ -370,7 +370,7 @@ Save-Artifact -Id 'system_time' -Category 'context' -Command 'Get-Date; [TimeZon
         local_time      = $now.ToString('yyyy-MM-ddTHH:mm:ss.fffzzz')
         utc_time        = $now.ToUniversalTime().ToString('yyyy-MM-ddTHH:mm:ss.fffZ')
         timezone_id     = $timeZone.Id
-        utc_offset      = $timeZone.GetUtcOffset($now).ToString()
+        utc_offset      = $now.ToString('zzz')
         daylight_saving = $timeZone.IsDaylightSavingTime($now)
     }
 }
