@@ -122,8 +122,42 @@ function Get-Sha256 {
     return (Get-FileHash -LiteralPath $Path -Algorithm SHA256).Hash.ToLowerInvariant()
 }
 
+function Invoke-NativeCommand {
+    param(
+        [Parameter(Mandatory)][string]$FilePath,
+        [string[]]$ArgumentList,
+        # Code page the program writes its messages in. Windows tools differ:
+        # wevtutil uses the ANSI code page (1252 on French Windows).
+        [System.Text.Encoding]$OutputEncoding
+    )
+    # On PowerShell 5.1, with $ErrorActionPreference set to Stop, the first
+    # line a native program writes to stderr aborts the call before its exit
+    # code is known. Rely on the exit code instead.
+    $ErrorActionPreference = 'Continue'
+
+    $previousEncoding = [Console]::OutputEncoding
+    if ($OutputEncoding) {
+        try { [Console]::OutputEncoding = $OutputEncoding }
+        catch { Write-CollectionLog "Could not set the console encoding: $($_.Exception.Message)" -Level WARN }
+    }
+    try {
+        $output = & $FilePath @ArgumentList 2>&1 | ForEach-Object { "$_" }
+    }
+    finally {
+        [Console]::OutputEncoding = $previousEncoding
+    }
+    $script:ArtifactExitCode = $LASTEXITCODE
+    if ($LASTEXITCODE -ne 0) {
+        throw ('{0} exited with code {1}: {2}' -f $FilePath, $LASTEXITCODE, ($output -join ' '))
+    }
+}
+
 # Runs one collection step and records it in the manifest. A failing step
 # is logged and the collection carries on.
+#
+# By default the Collect block returns records, saved as a JSON array. With
+# -Extension, the block receives the output file path and writes the file
+# itself (e.g. an exported event log).
 function Save-Artifact {
     param(
         [Parameter(Mandatory)][string]$Id,
@@ -132,7 +166,8 @@ function Save-Artifact {
         [string]$Category,
         # What runs, written to the manifest so the collection can be reproduced.
         [Parameter(Mandatory)][string]$Command,
-        [Parameter(Mandatory)][scriptblock]$Collect
+        [Parameter(Mandatory)][scriptblock]$Collect,
+        [string]$Extension = 'json'
     )
 
     $entry = [ordered]@{
@@ -149,24 +184,32 @@ function Save-Artifact {
         error        = $null
     }
     $script:ArtifactWarnings = New-Object System.Collections.Generic.List[string]
+    $script:ArtifactExitCode = $null
 
     try {
         # Turn non-terminating errors (e.g. "access denied" on one item)
         # into exceptions, so the catch block below reports them.
         $ErrorActionPreference = 'Stop'
 
-        $records = & $Collect
-
-        # Always an array, even with zero or one record.
-        $json = ConvertTo-Json -InputObject @($records) -Depth 4
-
-        $relativePath = '{0}/{1}.json' -f $Category, $Id
+        $relativePath = '{0}/{1}.{2}' -f $Category, $Id, $Extension
         $fullPath = Join-Path -Path $script:CollectionRoot -ChildPath $relativePath
         $folder = Split-Path -Path $fullPath -Parent
         if (-not (Test-Path -LiteralPath $folder)) {
             New-Item -ItemType Directory -Path $folder | Out-Null
         }
-        Write-Utf8File -Path $fullPath -Content $json
+
+        if ($Extension -eq 'json') {
+            $records = & $Collect
+            # Always an array, even with zero or one record.
+            $json = ConvertTo-Json -InputObject @($records) -Depth 4
+            Write-Utf8File -Path $fullPath -Content $json
+        }
+        else {
+            & $Collect $fullPath
+            if (-not (Test-Path -LiteralPath $fullPath)) {
+                throw 'The collection step did not write its output file.'
+            }
+        }
 
         $entry.output_path = $relativePath
         $entry.sha256 = Get-Sha256 -Path $fullPath
@@ -184,8 +227,35 @@ function Save-Artifact {
         Write-CollectionLog "Failed to collect ${Id}: $message" -Level ERROR
     }
 
+    $entry.exit_code = $script:ArtifactExitCode
     $entry.finished_utc = Get-UtcTimestamp
     $script:Artifacts.Add([pscustomobject]$entry)
+}
+
+# Records an artifact that was not attempted, e.g. Sysmon logs on a host
+# without Sysmon. Different from an error: nothing failed.
+function Add-SkippedArtifact {
+    param(
+        [Parameter(Mandatory)][string]$Id,
+        [Parameter(Mandatory)][string]$Category,
+        [Parameter(Mandatory)][string]$Command,
+        [Parameter(Mandatory)][string]$Reason
+    )
+    $now = Get-UtcTimestamp
+    $script:Artifacts.Add([pscustomobject][ordered]@{
+            id           = $Id
+            category     = $Category
+            command      = $Command
+            output_path  = $null
+            sha256       = $null
+            size_bytes   = $null
+            started_utc  = $now
+            finished_utc = $now
+            status       = 'skipped'
+            exit_code    = $null
+            error        = $Reason
+        })
+    Write-CollectionLog "Skipped ${Id}: $Reason"
 }
 
 function Get-HostInfo {
@@ -655,6 +725,32 @@ Save-Artifact -Id 'shell_history' -Category 'history' -Command 'Get-Content <pro
         catch {
             Add-ArtifactWarning "Could not read PowerShell history in ${folder}: $($_.Exception.Message)"
         }
+    }
+}
+
+$eventLogs = [ordered]@{
+    auth_logs       = 'Security'
+    system_logs     = 'System'
+    sysmon_logs     = 'Microsoft-Windows-Sysmon/Operational'
+    powershell_logs = 'Microsoft-Windows-PowerShell/Operational'
+}
+# Listing channel names works without admin rights, unlike reading them.
+$existingChannels = [System.Diagnostics.Eventing.Reader.EventLogSession]::GlobalSession.GetLogNames()
+
+foreach ($id in $eventLogs.Keys) {
+    $channel = $eventLogs[$id]
+    $command = 'wevtutil.exe epl "{0}" <output file>' -f $channel
+    if ($existingChannels -notcontains $channel) {
+        # Sysmon is not installed by default.
+        Add-SkippedArtifact -Id $id -Category 'logs' -Command $command -Reason "Event log not found on this host: $channel"
+        continue
+    }
+    # Export the raw .evtx rather than parsing it: analysts open it in their
+    # own tools, and the export keeps every field of every event.
+    Save-Artifact -Id $id -Category 'logs' -Command $command -Extension 'evtx' -Collect {
+        param($OutputFile)
+        $ansi = [System.Text.Encoding]::GetEncoding([Globalization.CultureInfo]::CurrentCulture.TextInfo.ANSICodePage)
+        Invoke-NativeCommand -FilePath 'wevtutil.exe' -ArgumentList 'epl', $channel, $OutputFile -OutputEncoding $ansi
     }
 }
 

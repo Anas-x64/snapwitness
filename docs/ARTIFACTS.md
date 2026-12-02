@@ -93,10 +93,14 @@ Notes on Windows:
 
 | id | Why it matters | Windows source | Linux source | Status |
 |---|---|---|---|---|
-| `auth_logs` | Logons, privilege use | `Security.evtx` (`wevtutil epl`) | `auth.log` / `secure`, `journalctl` | planned |
-| `system_logs` | Service installs, crashes | `System.evtx` | `journalctl` | planned |
-| `sysmon_logs` | Process, network and file telemetry | `Microsoft-Windows-Sysmon/Operational` | not applicable (skipped) | planned |
-| `powershell_logs` | Script block logging | `Microsoft-Windows-PowerShell/Operational` | not applicable (skipped) | planned |
+| `auth_logs` | Logons, privilege use | `Security` exported as `.evtx` (`wevtutil epl`), admin only | `auth.log` / `secure`, `journalctl` | windows |
+| `system_logs` | Service installs, crashes | `System` exported as `.evtx` | `journalctl` | windows |
+| `sysmon_logs` | Process, network and file telemetry | `Microsoft-Windows-Sysmon/Operational` as `.evtx`; skipped if Sysmon is not installed | not applicable (skipped) | windows |
+| `powershell_logs` | Script block logging | `Microsoft-Windows-PowerShell/Operational` as `.evtx` | not applicable (skipped) | windows |
+
+Event logs are exported as raw `.evtx` files rather than parsed: they keep
+every field of every event and open in the usual tools (Event Viewer,
+EvtxECmd, Chainsaw, Hayabusa...). They can be large: tens of megabytes each.
 
 ## files
 
