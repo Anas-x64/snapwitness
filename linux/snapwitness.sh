@@ -12,7 +12,7 @@
 # collector.
 #
 # Usage: snapwitness.sh [-o output_dir]
-# Run as root for a full collection.
+# Run as root for a full collection. Needs bash 4.2 or later.
 
 # No `set -e`: one failing artifact must not stop the collection.
 set -u
@@ -100,10 +100,68 @@ to_json_array() {
     if ((first)); then printf ']\n'; else printf '\n]\n'; fi
 }
 
+# Prints the SHA-256 of a file, or fails if it cannot be read. The file is
+# read on stdin: sha256sum escapes unusual file names in its output.
 sha256_of() {
-    local hash _
-    read -r hash _ < <(sha256sum -- "$1")
-    printf '%s' "$hash"
+    local out
+    out=$(sha256sum < "$1") || return 1
+    printf '%s' "${out%% *}"
+}
+
+# Prints seconds since the epoch as an ISO 8601 UTC timestamp. printf is a
+# builtin: no process is started, which matters inside long loops.
+epoch_to_utc() {
+    [[ $1 =~ ^[0-9]+$ ]] || return 1
+    TZ=UTC0 printf '%(%Y-%m-%dT%H:%M:%SZ)T' "$1"
+}
+
+# Drops bytes that are not valid UTF-8 (e.g. a file name in Latin-1): one
+# such byte would make the whole JSON file unreadable.
+clean_utf8() {
+    if command -v iconv > /dev/null 2>&1; then
+        iconv -f UTF-8 -t UTF-8 -c
+    else
+        cat
+    fi
+}
+
+# Fails with a message if a command is missing, so the artifact is
+# reported as an error rather than as an empty list.
+require_command() {
+    if ! command -v "$1" > /dev/null 2>&1; then
+        printf '%s not found on this host\n' "$1" >&2
+        return 127
+    fi
+}
+
+# Account names by UID, read once. getent also sees accounts from LDAP or
+# other directories, which may own processes.
+declare -A USER_BY_UID=()
+load_user_names() {
+    local name _ uid
+    while IFS=: read -r name _ uid _; do
+        [[ -n $name && $uid =~ ^[0-9]+$ ]] && USER_BY_UID[$uid]=$name
+    done < <(getent passwd 2> /dev/null || cat /etc/passwd 2> /dev/null)
+}
+
+# Prints "user<TAB>home" for each local account whose home folder exists,
+# each folder once. /etc/passwd is parsed, never sourced.
+list_homes() {
+    local name home seen=' '
+    while IFS=: read -r name _ _ _ _ home _; do
+        [[ -n $home && -d $home && $seen != *" $home "* ]] || continue
+        seen+="$home "
+        printf '%s\t%s\n' "$name" "$home"
+    done < /etc/passwd
+}
+
+# A folder we cannot enter is not the same as a folder without the file
+# we look for: report it.
+can_enter() {
+    if [[ -d $1 && ! -x $1 ]]; then
+        artifact_warning "Could not access $1: permission denied"
+        return 1
+    fi
 }
 
 # For items that cannot be read inside an artifact that otherwise works,
@@ -119,15 +177,17 @@ ARTIFACT_WARNINGS=0
 # Runs one collection step and records it in the manifest. A failing step
 # is logged and the collection carries on.
 #
-# The collect function prints one JSON object per line; they are saved as
-# a JSON array in <category>/<id>.json.
+# With the default extension, json, the collect function prints one JSON
+# object per line; they are saved as a JSON array in <category>/<id>.json.
+# With any other extension, it is given the output file path and writes
+# the file itself (e.g. a log archive).
 save_artifact() {
-    local id=$1 category=$2 command=$3 collect=$4
+    local id=$1 category=$2 command=$3 collect=$4 extension=${5:-json}
     local started relative full errors exit_code
     local status='ok' error='' sha256='' size=''
 
     started=$(utc_now)
-    relative="$category/$id.json"
+    relative="$category/$id.$extension"
     full="$COLLECTION_ROOT/$relative"
     errors="$COLLECTION_ROOT/.stderr.tmp"
     mkdir -p -- "$COLLECTION_ROOT/$category"
@@ -135,11 +195,20 @@ save_artifact() {
 
     # Run in the current shell, not a subshell, so that warnings counted by
     # the collect function are kept.
-    "$collect" > "$full.tmp" 2> "$errors"
-    exit_code=$?
+    if [[ $extension == 'json' ]]; then
+        "$collect" > "$full.tmp" 2> "$errors"
+        exit_code=$?
+        ((exit_code == 0)) && to_json_array < "$full.tmp" | clean_utf8 > "$full"
+    else
+        "$collect" "$full" > /dev/null 2> "$errors"
+        exit_code=$?
+        if ((exit_code == 0)) && [[ ! -f $full ]]; then
+            printf 'The collection step did not write its output file.' > "$errors"
+            exit_code=1
+        fi
+    fi
 
     if ((exit_code == 0)); then
-        to_json_array < "$full.tmp" > "$full"
         sha256=$(sha256_of "$full")
         size=$(stat -c %s -- "$full")
         if ((ARTIFACT_WARNINGS > 0)); then
@@ -167,6 +236,26 @@ save_artifact() {
         status "$(json_string "$status")" \
         exit_code "$(json_number "$exit_code")" \
         error "$(json_string_or_null "$error")")")
+}
+
+# Records an artifact that was not attempted, e.g. one that does not exist
+# on Linux. Different from an error: nothing failed.
+skip_artifact() {
+    local id=$1 category=$2 command=$3 reason=$4 now
+    now=$(utc_now)
+    ARTIFACT_ENTRIES+=("$(json_record \
+        id "$(json_string "$id")" \
+        category "$(json_string "$category")" \
+        command "$(json_string "$command")" \
+        output_path null \
+        sha256 null \
+        size_bytes null \
+        started_utc "$(json_string "$now")" \
+        finished_utc "$(json_string "$now")" \
+        status '"skipped"' \
+        exit_code null \
+        error "$(json_string "$reason")")")
+    log_line INFO "Skipped $id: $reason"
 }
 
 new_uuid() {
@@ -300,6 +389,332 @@ collect_system_time() {
         utc_offset "$(json_string "$(date -d "@$now" +%:z)")"
 }
 save_artifact system_time context 'date; timedatectl show --property=Timezone' collect_system_time
+
+load_user_names
+
+# Read from /proc rather than ps: same fields on every distribution, and
+# command lines are not cut.
+collect_process_list() {
+    local clk btime dir pid stat rest comm arg exe cmdline uid key value owner started
+    local -a fields args
+    clk=$(getconf CLK_TCK 2> /dev/null)
+    [[ $clk =~ ^[0-9]+$ ]] || clk=100
+    btime=$(awk '/^btime/ { print $2 }' /proc/stat 2> /dev/null)
+
+    for dir in /proc/[0-9]*; do
+        pid=${dir#/proc/}
+        # The process may exit while we read it: skip it then.
+        { read -r stat < "$dir/stat"; } 2> /dev/null || continue
+        # The name, in parentheses, may itself contain spaces or ")".
+        rest=${stat##*) }
+        read -r -a fields <<< "$rest"
+        # fields[0] is field 3 of stat (state): ppid is field 4, session
+        # field 6, starttime field 22 (clock ticks after boot).
+        started=''
+        if [[ $btime =~ ^[0-9]+$ && ${fields[19]:-} =~ ^[0-9]+$ ]]; then
+            TZ=UTC0 printf -v started '%(%Y-%m-%dT%H:%M:%SZ)T' "$((btime + fields[19] / clk))"
+        fi
+
+        comm=''
+        { read -r comm < "$dir/comm"; } 2> /dev/null
+        # Arguments are separated by NUL bytes.
+        args=()
+        while IFS= read -r -d '' arg; do
+            args+=("$arg")
+        done 2> /dev/null < "$dir/cmdline"
+        cmdline="${args[*]}"
+        # Other users' executables can only be read as root.
+        exe=$(readlink -- "$dir/exe" 2> /dev/null)
+
+        uid=''
+        while read -r key value _; do
+            if [[ $key == 'Uid:' ]]; then uid=$value; break; fi
+        done 2> /dev/null < "$dir/status"
+        owner=''
+        [[ -n $uid ]] && owner=${USER_BY_UID[$uid]:-$uid}
+
+        json_record \
+            pid "$(json_number "$pid")" \
+            ppid "$(json_number "${fields[1]:-}")" \
+            name "$(json_string_or_null "$comm")" \
+            executable_path "$(json_string_or_null "$exe")" \
+            command_line "$(json_string_or_null "$cmdline")" \
+            created_utc "$(json_string_or_null "$started")" \
+            session_id "$(json_number "${fields[3]:-}")" \
+            owner "$(json_string_or_null "$owner")"
+    done
+}
+save_artifact process_list volatile 'read /proc/<pid>/{stat,comm,cmdline,status}; readlink /proc/<pid>/exe' collect_process_list
+
+collect_process_executables() {
+    local dir pid path source sha256 size mtime pids_json in_memory deleted
+    local -a pid_list
+    local -A pids_by_path=()
+    for dir in /proc/[0-9]*; do
+        path=$(readlink -- "$dir/exe" 2> /dev/null) || continue
+        [[ -n $path ]] && pids_by_path[$path]+="${dir#/proc/} "
+    done
+
+    for path in "${!pids_by_path[@]}"; do
+        read -r -a pid_list <<< "${pids_by_path[$path]}"
+        # Read through /proc/<pid>/exe, not the path: it still works when
+        # the file was deleted from disk or never was on it (memfd).
+        source=''
+        for pid in "${pid_list[@]}"; do
+            if sha256=$(sha256_of "/proc/$pid/exe" 2> /dev/null); then
+                source="/proc/$pid/exe"
+                break
+            fi
+        done
+        if [[ -z $source ]]; then
+            artifact_warning "Could not read executable $path"
+            continue
+        fi
+        size='' mtime=''
+        read -r size mtime < <(stat -L -c '%s %Y' -- "$source" 2> /dev/null)
+
+        # A binary run from memory, e.g. "/memfd:name (deleted)": fileless
+        # execution. A deleted binary still running is also worth a look.
+        in_memory=false
+        [[ $path == /memfd:* ]] && in_memory=true
+        deleted=false
+        [[ $path == *' (deleted)' ]] && deleted=true
+        pids_json=$(printf '%s,' "${pid_list[@]}")
+
+        json_record \
+            path "$(json_string "$path")" \
+            pids "[${pids_json%,}]" \
+            sha256 "$(json_string "$sha256")" \
+            size_bytes "$(json_number "$size")" \
+            modified_utc "$(json_string_or_null "$(epoch_to_utc "$mtime")")" \
+            deleted "$deleted" \
+            in_memory "$in_memory"
+    done
+}
+save_artifact process_executables volatile 'sha256sum, stat -L on /proc/<pid>/exe (each running executable)' collect_process_executables
+
+# Splits "address:port" as printed by ss into two variables. Handles
+# "[::1]:22", "[fe80::1]%eth0:546", "127.0.0.53%lo:53" and "*:*".
+split_endpoint() {
+    local endpoint=$1 address port
+    port=${endpoint##*:}
+    address=${endpoint%:*}
+    # The zone comes after the bracket: "[fe80::1]%eth0".
+    address=${address//[\[\]]/}
+    [[ $port == '*' ]] && port=''
+    printf -v "$2" '%s' "$address"
+    printf -v "$3" '%s' "$port"
+}
+
+collect_network_connections() {
+    require_command ss || return
+    local netid state local_endpoint peer_endpoint process
+    local local_address local_port remote_address remote_port pid name
+    # e.g. users:(("sshd",pid=812,fd=3)): keep the first process.
+    local process_re='\(\("([^"]*)",pid=([0-9]+)'
+    # No -H: older ss versions (e.g. CentOS 7) do not have it. Skip the
+    # header line instead.
+    while read -r netid state _ _ local_endpoint peer_endpoint process; do
+        [[ $netid == 'Netid' ]] && continue
+        split_endpoint "$local_endpoint" local_address local_port
+        split_endpoint "$peer_endpoint" remote_address remote_port
+        pid='' name=''
+        if [[ $process =~ $process_re ]]; then
+            name=${BASH_REMATCH[1]}
+            pid=${BASH_REMATCH[2]}
+        fi
+        json_record \
+            protocol "$(json_string "$netid")" \
+            local_address "$(json_string_or_null "$local_address")" \
+            local_port "$(json_number "$local_port")" \
+            remote_address "$(json_string_or_null "$remote_address")" \
+            remote_port "$(json_number "$remote_port")" \
+            state "$(json_string_or_null "$state")" \
+            pid "$(json_number "$pid")" \
+            process_name "$(json_string_or_null "$name")" \
+            created_utc null
+    done < <(ss -tuanp)
+}
+save_artifact network_connections volatile 'ss -tuanp' collect_network_connections
+
+collect_network_addresses() {
+    require_command ip || return
+    local index name rest family cidr scope origin
+    local -A mac_by_index=()
+    local mac_re='link/[a-z0-9]+ ([0-9a-f:]+)'
+    while read -r index name rest; do
+        [[ $rest =~ $mac_re ]] && mac_by_index[${index%:}]=${BASH_REMATCH[1]}
+    done < <(ip -o link show)
+
+    while read -r index name family cidr rest; do
+        index=${index%:}
+        case $family in
+            inet) family='IPv4' ;;
+            inet6) family='IPv6' ;;
+            *) continue ;;
+        esac
+        scope=''
+        [[ $rest =~ scope\ ([a-z]+) ]] && scope=${BASH_REMATCH[1]}
+        # "dynamic": from DHCP or router advertisements.
+        origin='static'
+        [[ " $rest " == *' dynamic '* ]] && origin='dynamic'
+        json_record \
+            interface_alias "$(json_string "$name")" \
+            interface_index "$(json_number "$index")" \
+            mac_address "$(json_string_or_null "${mac_by_index[$index]:-}")" \
+            address_family "$(json_string "$family")" \
+            ip_address "$(json_string "${cidr%/*}")" \
+            prefix_length "$(json_number "${cidr#*/}")" \
+            origin "$(json_string "$origin")" \
+            scope "$(json_string_or_null "$scope")"
+    done < <(ip -o addr show)
+}
+save_artifact network_addresses volatile 'ip -o link show; ip -o addr show' collect_network_addresses
+
+collect_network_routes() {
+    require_command ip || return
+    local version family type destination via dev metric table i
+    local -a tokens
+    for version in 4 6; do
+        family="IPv$version"
+        while read -r -a tokens; do
+            ((${#tokens[@]})) || continue
+            type='unicast'
+            case ${tokens[0]} in
+                local | broadcast | anycast | multicast | unreachable | blackhole | prohibit | throw | nat | unicast)
+                    type=${tokens[0]}
+                    tokens=("${tokens[@]:1}")
+                    ;;
+            esac
+            # Same notation as Windows: 0.0.0.0/0, not "default".
+            destination=${tokens[0]}
+            if [[ $destination == 'default' ]]; then
+                if ((version == 4)); then destination='0.0.0.0/0'; else destination='::/0'; fi
+            elif [[ $destination != */* ]]; then
+                if ((version == 4)); then destination+='/32'; else destination+='/128'; fi
+            fi
+            via='' dev='' metric='' table='main'
+            for ((i = 1; i < ${#tokens[@]} - 1; i++)); do
+                case ${tokens[i]} in
+                    via) via=${tokens[i + 1]} ;;
+                    dev) dev=${tokens[i + 1]} ;;
+                    metric) metric=${tokens[i + 1]} ;;
+                    table) table=${tokens[i + 1]} ;;
+                esac
+            done
+            json_record \
+                destination "$(json_string "$destination")" \
+                next_hop "$(json_string_or_null "$via")" \
+                interface_alias "$(json_string_or_null "$dev")" \
+                metric "$(json_number "$metric")" \
+                address_family "$(json_string "$family")" \
+                type "$(json_string "$type")" \
+                table "$(json_string "$table")"
+        done < <(ip -"$version" route show table all)
+    done
+}
+save_artifact network_routes volatile 'ip -4 route show table all; ip -6 route show table all' collect_network_routes
+
+collect_network_neighbors() {
+    require_command ip || return
+    local dev mac i
+    local -a tokens
+    # The ARP / NDP cache: hosts this machine talked to recently on the LAN.
+    while read -r -a tokens; do
+        ((${#tokens[@]})) || continue
+        dev='' mac=''
+        for ((i = 1; i < ${#tokens[@]} - 1; i++)); do
+            case ${tokens[i]} in
+                dev) dev=${tokens[i + 1]} ;;
+                lladdr) mac=${tokens[i + 1]} ;;
+            esac
+        done
+        json_record \
+            ip_address "$(json_string "${tokens[0]}")" \
+            mac_address "$(json_string_or_null "$mac")" \
+            state "$(json_string_or_null "${tokens[${#tokens[@]} - 1]}")" \
+            interface_alias "$(json_string_or_null "$dev")"
+    done < <(ip neigh show)
+}
+save_artifact network_neighbors volatile 'ip neigh show' collect_network_neighbors
+
+skip_artifact dns_cache volatile 'none' 'Linux has no standard DNS cache to read'
+
+# Prints a local date such as "2026-12-06 21:28:29" as a UTC timestamp.
+local_to_utc() {
+    local epoch
+    [[ -n $1 ]] || return 1
+    # Not date -u -d: -u would also read the input as UTC.
+    epoch=$(date -d "$1" +%s 2> /dev/null) || return 1
+    epoch_to_utc "$epoch"
+}
+
+collect_logged_on_sessions() {
+    local id _ key value user type class service tty remote remote_host when
+    # systemd-logind knows the session type and where it comes from. Hosts
+    # without it (containers, older systems) fall back to who.
+    if command -v loginctl > /dev/null 2>&1 && loginctl list-sessions --no-legend > /dev/null 2>&1; then
+        while read -r id _; do
+            [[ -n $id ]] || continue
+            user='' type='' class='' service='' tty='' remote='' remote_host='' when=''
+            while IFS='=' read -r key value; do
+                case $key in
+                    Name) user=$value ;;
+                    Type) type=$value ;;
+                    Class) class=$value ;;
+                    Service) service=$value ;;
+                    TTY) tty=$value ;;
+                    Remote) remote=$value ;;
+                    RemoteHost) remote_host=$value ;;
+                    # e.g. "Sun 2026-12-06 21:28:29 CET", in local time: keep
+                    # the date and time, the abbreviation is ambiguous.
+                    Timestamp) read -r _ when value _ <<< "$value"; when+=" $value" ;;
+                esac
+            done < <(loginctl show-session "$id" -p Name -p Type -p Class -p Service -p TTY -p Remote -p RemoteHost -p Timestamp 2> /dev/null)
+            [[ $remote == 'yes' ]] && remote=true || remote=false
+            json_record \
+                logon_id "$(json_string "$id")" \
+                logon_type "$(json_string_or_null "$type")" \
+                user "$(json_string_or_null "$user")" \
+                service "$(json_string_or_null "$service")" \
+                class "$(json_string_or_null "$class")" \
+                tty "$(json_string_or_null "$tty")" \
+                remote "$remote" \
+                remote_host "$(json_string_or_null "$remote_host")" \
+                started_utc "$(json_string_or_null "$(local_to_utc "${when# }")")"
+        done < <(loginctl list-sessions --no-legend)
+        return 0
+    fi
+
+    require_command who || return
+    local a b c rest
+    while read -r user tty a b c rest; do
+        # The date is "2026-12-06 21:28" or "Dec  6 21:28" depending on the
+        # locale and the coreutils version.
+        if [[ $a == ????-??-?? ]]; then
+            when="$a $b"
+            rest="$c $rest"
+        else
+            when="$a $b $c"
+        fi
+        remote_host=''
+        [[ $rest =~ \(([^\)]*)\) ]] && remote_host=${BASH_REMATCH[1]}
+        # "(:0)" is a local graphical session, not a remote host.
+        remote=false
+        [[ -n $remote_host && $remote_host != :* ]] && remote=true
+        json_record \
+            logon_id null \
+            logon_type null \
+            user "$(json_string "$user")" \
+            service null \
+            class null \
+            tty "$(json_string_or_null "$tty")" \
+            remote "$remote" \
+            remote_host "$(json_string_or_null "$remote_host")" \
+            started_utc "$(json_string_or_null "$(local_to_utc "$when")")"
+    done < <(who)
+}
+save_artifact logged_on_sessions volatile 'loginctl list-sessions; loginctl show-session <id> (or who)' collect_logged_on_sessions
 
 log_line INFO 'Collection finished'
 write_manifest "$(utc_now)"

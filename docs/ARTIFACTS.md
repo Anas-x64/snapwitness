@@ -23,14 +23,14 @@ the platforms where it is implemented.
 
 | id | Why it matters | Windows source | Linux source | Status |
 |---|---|---|---|---|
-| `process_list` | Malware running now; parent/child anomalies | `Win32_Process` (command line, parent PID, path); owner via `Get-Process -IncludeUserName`, admin only | `ps -eo ...` | windows |
-| `process_executables` | Hash, size and signature of each running binary; on Linux, binaries deleted from disk or run from `memfd:` (fileless execution) | `Get-FileHash`, `Get-AuthenticodeSignature` on process paths | `/proc/<pid>/exe` | windows |
-| `network_connections` | Command-and-control and lateral movement | `Get-NetTCPConnection`, `Get-NetUDPEndpoint` | `ss -tunap` | windows |
-| `network_addresses` | Interfaces, IP and MAC addresses | `Get-NetIPAddress`, `Get-NetAdapter` | `ip addr` | windows |
-| `network_routes` | Unexpected routes or gateways | `Get-NetRoute` | `ip route` | windows |
-| `network_neighbors` | Hosts recently reached on the local network (ARP/NDP cache) | `Get-NetNeighbor` | `ip neigh` | windows |
-| `dns_cache` | Recently resolved domains | `Get-DnsClientCache` | not standard (skipped) | windows |
-| `logged_on_sessions` | Who is logged on, with which logon type | `Win32_LogonSession` + `Win32_Account` | `who`, `w` | windows |
+| `process_list` | Malware running now; parent/child anomalies | `Win32_Process` (command line, parent PID, path); owner via `Get-Process -IncludeUserName`, admin only | `/proc/<pid>/stat`, `comm`, `cmdline`, `status`, `exe` | windows, linux |
+| `process_executables` | Hash, size and signature of each running binary; on Linux, binaries deleted from disk or run from `memfd:` (fileless execution) | `Get-FileHash`, `Get-AuthenticodeSignature` on process paths | `sha256sum`, `stat -L` on `/proc/<pid>/exe` | windows, linux |
+| `network_connections` | Command-and-control and lateral movement | `Get-NetTCPConnection`, `Get-NetUDPEndpoint` | `ss -tuanp` | windows, linux |
+| `network_addresses` | Interfaces, IP and MAC addresses | `Get-NetIPAddress`, `Get-NetAdapter` | `ip -o link show`, `ip -o addr show` | windows, linux |
+| `network_routes` | Unexpected routes or gateways | `Get-NetRoute` | `ip route show table all` (IPv4 and IPv6) | windows, linux |
+| `network_neighbors` | Hosts recently reached on the local network (ARP/NDP cache) | `Get-NetNeighbor` | `ip neigh show` | windows, linux |
+| `dns_cache` | Recently resolved domains | `Get-DnsClientCache` | not standard (skipped) | windows, linux |
+| `logged_on_sessions` | Who is logged on, with which logon type | `Win32_LogonSession` + `Win32_Account` | `loginctl`, or `who` without systemd-logind | windows, linux |
 
 Notes on Windows:
 
@@ -46,6 +46,22 @@ Notes on Windows:
   error in that case rather than an empty list.
 - `logged_on_sessions` does not show where a remote session comes from.
   The source address of a logon is in the Security log (event 4624).
+
+Notes on Linux:
+
+- Without root, `executable_path` is empty for other users' processes, and
+  `ss` shows no process for their sockets.
+- `process_executables` hashes each binary through `/proc/<pid>/exe`, so it
+  also works for binaries deleted from disk. `deleted` and `in_memory`
+  (`/memfd:`, fileless execution) flag them. There are no signatures on
+  Linux, so these replace `signature_status` and `signer`.
+- `state` is the one `ss` prints (`ESTAB`, `LISTEN`, `UNCONN`...), and
+  `created_utc` is always null: Linux does not record when a socket opened.
+- `network_routes` adds `type` (`unicast`, `local`, `broadcast`...) and
+  `table`, so the kernel's local routes are not mistaken for real ones.
+- `logged_on_sessions` comes from systemd-logind when available and, unlike
+  Windows, includes `remote_host`. `service` is the PAM service (`sshd`,
+  `gdm-password`...). The `who` fallback has no session id or type.
 
 ## persistence
 
