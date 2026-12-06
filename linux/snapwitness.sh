@@ -367,6 +367,9 @@ if [[ -e $COLLECTION_ROOT ]]; then
     exit 1
 fi
 mkdir -p -- "$COLLECTION_ROOT" || exit 1
+# Absolute, so the listing of /tmp can leave out the collection itself
+# whatever -o was given.
+COLLECTION_ROOT=$(cd -- "$COLLECTION_ROOT" && pwd) || exit 1
 LOG_FILE="$COLLECTION_ROOT/collection.log"
 
 log_line INFO "snapwitness $TOOL_VERSION started on $(uname -n)"
@@ -1150,6 +1153,147 @@ collect_ssh_authorized_keys() {
     done < <(list_homes)
 }
 save_artifact ssh_authorized_keys accounts 'read ~/.ssh/authorized_keys, ~/.ssh/authorized_keys2 in each home' collect_ssh_authorized_keys
+
+collect_shell_history() {
+    local user home name file line line_number timestamp
+    # zsh with EXTENDED_HISTORY: ": <start>:<duration>;<command>".
+    local zsh_re='^: ([0-9]+):[0-9]+;(.*)$'
+    while IFS=$'\t' read -r user home; do
+        can_enter "$home" || continue
+        for name in .bash_history .zsh_history .sh_history .ash_history .history \
+            .local/share/fish/fish_history .python_history .mysql_history .psql_history; do
+            file="$home/$name"
+            [[ -e $file ]] || continue
+            if [[ ! -r $file ]]; then
+                artifact_warning "Could not read $file: permission denied"
+                continue
+            fi
+            line_number=0 timestamp=''
+            while IFS= read -r line || [[ -n $line ]]; do
+                line_number=$((line_number + 1))
+                # bash writes "#<epoch>" before each command when
+                # HISTTIMEFORMAT is set.
+                if [[ $name == .bash_history && $line =~ ^#([0-9]{9,})$ ]]; then
+                    timestamp=${BASH_REMATCH[1]}
+                    continue
+                fi
+                if [[ $name == .zsh_history && $line =~ $zsh_re ]]; then
+                    timestamp=${BASH_REMATCH[1]}
+                    line=${BASH_REMATCH[2]}
+                fi
+                json_record \
+                    path "$(json_string "$file")" \
+                    line_number "$line_number" \
+                    command "$(json_string "$line")" \
+                    timestamp_utc "$(json_string_or_null "$(epoch_to_utc "$timestamp")")"
+                timestamp=''
+            done < "$file"
+        done
+    done < <(list_homes)
+}
+save_artifact shell_history history 'read shell, Python, MySQL and PostgreSQL history files in each home' collect_shell_history
+
+# Prints the paths that exist, without the leading "/", for tar -C /.
+existing_paths() {
+    local path
+    for path in "$@"; do
+        [[ -e $path ]] && printf '%s\n' "${path#/}"
+    done
+}
+
+# Archives log files as they are, with their dates and owners, like the
+# raw .evtx export on Windows. Called by save_artifact with the output file
+# and, through LOG_PATHS, the files to archive.
+LOG_PATHS=()
+archive_logs() {
+    local output=$1 errors rc line
+    errors=$(tar -czf "$output" -C / --ignore-failed-read -- "${LOG_PATHS[@]}" 2>&1)
+    rc=$?
+    # Exit code 1: a file changed while it was read. Expected for logs
+    # still being written; the archive is complete up to that point.
+    if ((rc > 1)); then
+        printf '%s\n' "$errors" >&2
+        return "$rc"
+    fi
+    while IFS= read -r line; do
+        [[ -n $line ]] || continue
+        if [[ $line == *'file changed as we read it'* ]]; then
+            log_line INFO "tar: $line"
+        else
+            artifact_warning "tar: $line"
+        fi
+    done <<< "$errors"
+    return 0
+}
+
+# Text logs: auth.log on Debian and Ubuntu, secure on Red Hat. wtmp and
+# btmp record logons and failed logons, lastlog the last logon of each
+# account; read them with last, lastb and lastlog.
+mapfile -t LOG_PATHS < <(existing_paths /var/log/auth.log* /var/log/secure* \
+    /var/log/wtmp* /var/log/btmp* /var/log/lastlog)
+logs_command="tar -czf <output file> -C / ${LOG_PATHS[*]:-var/log/auth.log* var/log/secure* var/log/wtmp* var/log/btmp* var/log/lastlog}"
+if ((${#LOG_PATHS[@]})); then
+    save_artifact auth_logs logs "$logs_command" archive_logs tar.gz
+else
+    skip_artifact auth_logs logs "$logs_command" 'No authentication log file on this host; on journald-only systems these events are in system_logs'
+fi
+
+# The systemd journal is copied as raw files: read it with
+# journalctl --directory=<folder>.
+mapfile -t LOG_PATHS < <(existing_paths /var/log/syslog* /var/log/messages* \
+    /var/log/kern.log* /var/log/journal /run/log/journal)
+logs_command="tar -czf <output file> -C / ${LOG_PATHS[*]:-var/log/syslog* var/log/messages* var/log/kern.log* var/log/journal run/log/journal}"
+if ((${#LOG_PATHS[@]})); then
+    save_artifact system_logs logs "$logs_command" archive_logs tar.gz
+else
+    skip_artifact system_logs logs "$logs_command" 'No system log file or journal on this host'
+fi
+
+skip_artifact sysmon_logs logs 'none' 'Sysmon for Linux writes to syslog: its events are in system_logs'
+skip_artifact powershell_logs logs 'none' 'No PowerShell event log on Linux: pwsh writes to syslog, see system_logs'
+
+collect_staging_dirs_listing() {
+    local folder size mtime mode owner path sha256 errors line runnable
+    # Hashing every temporary file would be slow; hash what can be run.
+    local runnable_re='\.(sh|py|pl|rb|php|so|elf|bin|jar|run|appimage)$'
+    local max_hash_size=$((50 * 1024 * 1024))
+    errors="$COLLECTION_ROOT/.find_errors.tmp"
+    for folder in /tmp /var/tmp /dev/shm; do
+        [[ -d $folder ]] || continue
+        # 3 levels: the same depth as on Windows, and still sees tools
+        # unpacked into a subfolder.
+        while IFS= read -r -d '' size && IFS= read -r -d '' mtime &&
+            IFS= read -r -d '' mode && IFS= read -r -d '' owner &&
+            IFS= read -r -d '' path; do
+            # Executable for anyone, or a script or library by its name.
+            runnable=false
+            if ((8#$mode & 8#111)) || [[ ${path,,} =~ $runnable_re ]]; then
+                runnable=true
+            fi
+            sha256=''
+            if [[ $runnable == true ]] && ((size <= max_hash_size)); then
+                if ! sha256=$(sha256_of "$path" 2> /dev/null); then
+                    artifact_warning "Could not hash $path"
+                    sha256=''
+                fi
+            fi
+            json_record \
+                folder "$(json_string "$folder")" \
+                path "$(json_string "$path")" \
+                size_bytes "$(json_number "$size")" \
+                owner "$(json_string_or_null "$owner")" \
+                created_utc null \
+                modified_utc "$(json_string_or_null "$(epoch_to_utc "${mtime%.*}")")" \
+                sha256 "$(json_string_or_null "$sha256")"
+        done < <(find "$folder" -maxdepth 3 -path "$COLLECTION_ROOT" -prune -o -type f \
+            -printf '%s\0%T@\0%m\0%u\0%p\0' 2> "$errors")
+        while IFS= read -r line; do
+            artifact_warning "$line"
+        done < "$errors"
+    done
+    rm -f -- "$errors"
+}
+save_artifact staging_dirs_listing files 'find /tmp /var/tmp /dev/shm -maxdepth 3 -type f; sha256sum of runnable files up to 50 MB' collect_staging_dirs_listing
 
 log_line INFO 'Collection finished'
 write_manifest "$(utc_now)"

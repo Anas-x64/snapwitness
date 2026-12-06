@@ -3,10 +3,10 @@
 Live-response evidence collection for Windows and Linux, with a single
 verifiable output format.
 
-> **Status: early development.** The Windows collector covers every
-> artifact in the list. The Linux collector writes a valid manifest but
-> only collects the system time so far. See
-> [`docs/ARTIFACTS.md`](docs/ARTIFACTS.md) for progress.
+> **Status: early development.** Both collectors cover every artifact in
+> the list. The Windows collector has been tested as Administrator; the
+> Linux collector has not been run on a real Linux host yet. See
+> [`docs/ARTIFACTS.md`](docs/ARTIFACTS.md) for details.
 
 ## Usage
 
@@ -20,8 +20,9 @@ powershell.exe -ExecutionPolicy Bypass -File .\windows\Invoke-SnapWitness.ps1 -O
 
 ### Linux
 
-Run as root for a full collection. Needs Bash 4 and the usual GNU tools
-(`date`, `sha256sum`, `stat`):
+Run as root for a full collection. Needs Bash 4.2 or later, the usual GNU
+tools (`date`, `find`, `sha256sum`, `stat`, `tar`) and `iproute2` (`ip`,
+`ss`); `services` and timers need systemd:
 
 ```sh
 sudo ./linux/snapwitness.sh -o /mnt/usb/cases

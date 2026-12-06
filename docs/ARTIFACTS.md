@@ -117,7 +117,7 @@ Notes on Linux:
 
 | id | Why it matters | Windows source | Linux source | Status |
 |---|---|---|---|---|
-| `shell_history` | What was typed | PSReadLine `*_history.txt` per user profile | `~/.bash_history` etc. per user | windows |
+| `shell_history` | What was typed | PSReadLine `*_history.txt` per user profile | bash, zsh, sh, fish, Python, MySQL, PostgreSQL history files per user | windows, linux |
 
 Notes on Windows:
 
@@ -130,21 +130,36 @@ Notes on Windows:
 - PSReadLine does not save commands that look like they contain secrets
   (e.g. `password`, `token`), and keeps no timestamps.
 
+Notes on Linux:
+
+- `timestamp_utc` is filled for bash when `HISTTIMEFORMAT` was set, and for
+  zsh with `EXTENDED_HISTORY`. Other files have no timestamps.
+- bash writes its history when the shell exits: commands of sessions still
+  open are not in the file yet.
+
 ## logs
 
 | id | Why it matters | Windows source | Linux source | Status |
 |---|---|---|---|---|
-| `auth_logs` | Logons, privilege use | `Security` exported as `.evtx` (`wevtutil epl`), admin only | `auth.log` / `secure`, `journalctl` | windows |
-| `system_logs` | Service installs, crashes | `System` exported as `.evtx` | `journalctl` | windows |
-| `sysmon_logs` | Process, network and file telemetry | `Microsoft-Windows-Sysmon/Operational` as `.evtx`; skipped if Sysmon is not installed | not applicable (skipped) | windows |
-| `powershell_logs` | Script block logging | `Microsoft-Windows-PowerShell/Operational` as `.evtx` | not applicable (skipped) | windows |
+| `auth_logs` | Logons, privilege use | `Security` exported as `.evtx` (`wevtutil epl`), admin only | `auth.log*` / `secure*`, `wtmp`, `btmp`, `lastlog` as `.tar.gz` | windows, linux |
+| `system_logs` | Service installs, crashes | `System` exported as `.evtx` | `syslog*` / `messages*`, `kern.log*`, raw journal files as `.tar.gz` | windows, linux |
+| `sysmon_logs` | Process, network and file telemetry | `Microsoft-Windows-Sysmon/Operational` as `.evtx`; skipped if Sysmon is not installed | skipped: Sysmon for Linux writes to syslog | windows, linux |
+| `powershell_logs` | Script block logging | `Microsoft-Windows-PowerShell/Operational` as `.evtx` | skipped: `pwsh` writes to syslog | windows, linux |
 
 Event logs are exported as raw `.evtx` files rather than parsed: they keep
 every field of every event and open in the usual tools (Event Viewer,
 EvtxECmd, Chainsaw, Hayabusa...). They can be large: tens of megabytes each.
 
+On Linux, log files are archived as they are with `tar`, keeping their
+dates and owners. Read `wtmp` and `btmp` with `last -f` and `lastb -f`,
+and the journal with `journalctl --directory=<folder>`. The journal can be
+large: up to several gigabytes on a busy host. Debian 12 and later have no
+`auth.log` by default: their logons are only in the journal, in
+`system_logs`. Without root, `btmp` and most logs cannot be read and are
+listed in `collection.log`.
+
 ## files
 
 | id | Why it matters | Windows source | Linux source | Status |
 |---|---|---|---|---|
-| `staging_dirs_listing` | Common drop locations for tools | Each profile's `AppData\Local\Temp`, `C:\Windows\Temp`, `C:\Users\Public`; 2 levels deep; SHA-256 of runnable files up to 50 MB | `/tmp`, `/var/tmp`, `/dev/shm` | windows |
+| `staging_dirs_listing` | Common drop locations for tools | Each profile's `AppData\Local\Temp`, `C:\Windows\Temp`, `C:\Users\Public`; 2 levels deep; SHA-256 of runnable files up to 50 MB | `/tmp`, `/var/tmp`, `/dev/shm`; 3 levels deep; SHA-256 of executable files, scripts and libraries up to 50 MB | windows, linux |
