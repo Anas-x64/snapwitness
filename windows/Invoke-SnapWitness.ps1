@@ -135,8 +135,10 @@ function Write-Utf8File {
 
 function Get-Sha256 {
     param([Parameter(Mandatory)][string]$Path)
-    # Lowercase hex, like sha256sum on Linux.
-    return (Get-FileHash -LiteralPath $Path -Algorithm SHA256).Hash.ToLowerInvariant()
+    # Lowercase hex, like sha256sum on Linux. Get-FileHash comes from a module
+    # and ignores the caller's $ErrorActionPreference: without -ErrorAction
+    # Stop, an unreadable file prints an error and returns nothing.
+    return (Get-FileHash -LiteralPath $Path -Algorithm SHA256 -ErrorAction Stop).Hash.ToLowerInvariant()
 }
 
 function Invoke-NativeCommand {
