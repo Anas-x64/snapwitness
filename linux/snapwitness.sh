@@ -1072,6 +1072,15 @@ collect_privileged_members() {
     # a container.
     local -A privileged=([root]=1 [sudo]=1 [wheel]=1 [admin]=1 [docker]=1 [lxd]=1)
     local -A gid_of=()
+    # Without these files the result would be an empty list, which would
+    # wrongly read as "nobody is privileged".
+    for file in /etc/group /etc/passwd; do
+        if [[ ! -r $file ]]; then
+            printf 'Could not read %s
+' "$file" >&2
+            return 1
+        fi
+    done
 
     while IFS=: read -r group _ gid members; do
         [[ -n ${privileged[$group]:-} ]] || continue
