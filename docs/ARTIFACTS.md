@@ -67,10 +67,10 @@ Notes on Linux:
 
 | id | Why it matters | Windows source | Linux source | Status |
 |---|---|---|---|---|
-| `services` | Malicious services survive reboots | `Win32_Service`, plus `ServiceDll` for services hosted by svchost | `systemctl list-unit-files`, unit files | windows |
-| `scheduled_tasks` | Scheduled re-execution | `Get-ScheduledTask` | crontabs, systemd timers, `at` | windows |
-| `autostart_entries` | Run at logon | Run/RunOnce keys, Winlogon `Shell`/`Userinit`, Startup folders | shell profiles (`/etc/profile.d`, `~/.bashrc`) | windows |
-| `preload_hooks` | Library injection into every process | `AppInit_DLLs`, `LoadAppInit_DLLs` | `/etc/ld.so.preload` | windows |
+| `services` | Malicious services survive reboots | `Win32_Service`, plus `ServiceDll` for services hosted by svchost | `systemctl list-unit-files`, `list-units`, `show` | windows, linux |
+| `scheduled_tasks` | Scheduled re-execution | `Get-ScheduledTask` | crontabs, `/etc/cron.*` scripts, systemd timers, `at` spool | windows, linux |
+| `autostart_entries` | Run at logon | Run/RunOnce keys, Winlogon `Shell`/`Userinit`, Startup folders | shell startup files (`/etc/profile.d`, `~/.bashrc`...), XDG autostart, `/etc/rc.local` | windows, linux |
+| `preload_hooks` | Library injection into every process | `AppInit_DLLs`, `LoadAppInit_DLLs` | `/etc/ld.so.preload`, `LD_PRELOAD` in `/etc/environment` | windows, linux |
 
 Notes on Windows:
 
@@ -81,13 +81,37 @@ Notes on Windows:
   tasks cannot be read. Unreadable items are listed in `collection.log`
   and the artifact is marked as partial.
 
+Notes on Linux:
+
+- `services` needs systemd; on other init systems it is reported as an
+  error. `unit_file` and `drop_ins` show where the service is defined:
+  an `override.conf` can replace `ExecStart`. An empty `account` means
+  root.
+- `scheduled_tasks` has a `source` field (`crontab`, `cron_script`,
+  `at_job`, `systemd_timer`). Users' crontabs and `at` jobs can only be
+  read as root.
+- `autostart_entries` includes the `content` of each file up to 64 KB,
+  since a malicious line is usually appended to an existing file.
+
 ## accounts
 
 | id | Why it matters | Windows source | Linux source | Status |
 |---|---|---|---|---|
-| `local_users` | Accounts created by an attacker | `Get-LocalUser` | `/etc/passwd` | windows |
-| `privileged_members` | Who holds admin or remote access rights | `Get-LocalGroupMember` on Administrators, Remote Desktop Users, Remote Management Users (by SID) | `sudo` / `wheel` groups, `/etc/sudoers*` | windows |
-| `ssh_authorized_keys` | Backdoor access by key | `<profile>\.ssh\authorized_keys`, `administrators_authorized_keys` | `~/.ssh/authorized_keys` | windows |
+| `local_users` | Accounts created by an attacker | `Get-LocalUser` | `/etc/passwd`, `/etc/shadow` | windows, linux |
+| `privileged_members` | Who holds admin or remote access rights | `Get-LocalGroupMember` on Administrators, Remote Desktop Users, Remote Management Users (by SID) | `root`, `sudo`, `wheel`, `admin`, `docker`, `lxd` groups; `/etc/sudoers*` | windows, linux |
+| `ssh_authorized_keys` | Backdoor access by key | `<profile>\.ssh\authorized_keys`, `administrators_authorized_keys` | `~/.ssh/authorized_keys`, `authorized_keys2` | windows, linux |
+
+Notes on Linux:
+
+- `password_state` is `set`, `locked` or `empty` (no password needed), and
+  is null without root, like `password_last_set_utc`: both come from
+  `/etc/shadow`. Look for a second account with `uid` 0.
+- `docker` and `lxd` are listed because their members can get a root
+  shell through a container.
+- `sudoers_rule` entries need root. Their `rule` is the line as written,
+  aliases are not expanded.
+- Only the default `authorized_keys` files are read: a custom
+  `AuthorizedKeysFile` in `sshd_config` is not followed.
 
 ## history
 

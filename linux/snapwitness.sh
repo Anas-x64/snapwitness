@@ -716,6 +716,441 @@ collect_logged_on_sessions() {
 }
 save_artifact logged_on_sessions volatile 'loginctl list-sessions; loginctl show-session <id> (or who)' collect_logged_on_sessions
 
+# Prints the unit names listed by systemctl, each once. "systemctl
+# list-units" marks some units with a bullet ("*" in the C locale).
+list_systemd_units() {
+    local unit rest
+    local -A seen=()
+    while read -r unit rest; do
+        [[ $unit == '*' || $unit == '●' ]] && read -r unit _ <<< "$rest"
+        [[ -n $unit && -z ${seen[$unit]:-} ]] || continue
+        seen[$unit]=1
+        printf '%s\n' "$unit"
+    done < <("$@")
+}
+
+# Prints the values of the "key=value" parts of a systemd property such as
+# ExecStart or TimersCalendar: "{ path=/x ; argv[]=/x -d ; ... }". Several
+# entries are joined with " ; ". With with_key as $3, prints "key=value".
+systemd_property_parts() {
+    local value=$1 key=$2 with_key=${3:-} out='' part re
+    re="($key)=([^;]*[^; ]) ;"
+    while [[ $value =~ $re ]]; do
+        part=${BASH_REMATCH[2]}
+        [[ -n $with_key ]] && part="${BASH_REMATCH[1]}=$part"
+        out+="${out:+ ; }$part"
+        value=${value#*"${BASH_REMATCH[0]}"}
+    done
+    printf '%s' "$out"
+}
+
+collect_services() {
+    require_command systemctl || return
+    local -a units=()
+    local unit key value
+    local id description active sub file_state exec fragment drop_ins user main_pid
+    # Unit files include services that are installed but not running.
+    # Templates (name@.service) cannot be queried; their instances, listed
+    # by list-units, can.
+    while read -r unit; do
+        [[ $unit == *.service && $unit != *@.service ]] && units+=("$unit")
+    done < <(
+        list_systemd_units systemctl list-unit-files --type=service --no-legend --no-pager
+        list_systemd_units systemctl list-units --type=service --all --no-legend --no-pager --plain
+    )
+    ((${#units[@]})) || return 0
+
+    emit_service() {
+        [[ -n $id ]] || return 0
+        ((main_pid > 0)) || main_pid=''
+        json_record \
+            name "$(json_string "$id")" \
+            display_name "$(json_string_or_null "$description")" \
+            state "$(json_string_or_null "$active")" \
+            sub_state "$(json_string_or_null "$sub")" \
+            start_mode "$(json_string_or_null "$file_state")" \
+            binary_path "$(json_string_or_null "$exec")" \
+            unit_file "$(json_string_or_null "$fragment")" \
+            drop_ins "$(json_string_or_null "$drop_ins")" \
+            account "$(json_string_or_null "$user")" \
+            pid "$(json_number "$main_pid")"
+    }
+
+    reset_service() {
+        id='' description='' active='' sub='' file_state='' exec=''
+        fragment='' drop_ins='' user='' main_pid=0
+    }
+
+    # One block of properties per unit, separated by an empty line. The
+    # order of the properties inside a block is not documented.
+    reset_service
+    while IFS='=' read -r key value; do
+        case $key in
+            '') emit_service; reset_service ;;
+            Id) id=$value ;;
+            Description) description=$value ;;
+            ActiveState) active=$value ;;
+            SubState) sub=$value ;;
+            UnitFileState) file_state=$value ;;
+            ExecStart) exec+="${exec:+ ; }$(systemd_property_parts "$value" 'argv\[\]')" ;;
+            FragmentPath) fragment=$value ;;
+            # Override files (e.g. override.conf) can replace ExecStart.
+            DropInPaths) drop_ins=$value ;;
+            User) user=$value ;;
+            MainPID) main_pid=$value ;;
+        esac
+    done < <(systemctl show --no-pager -p Id -p Description -p ActiveState -p SubState \
+        -p UnitFileState -p ExecStart -p FragmentPath -p DropInPaths -p User -p MainPID -- "${units[@]}")
+    emit_service
+}
+save_artifact services persistence 'systemctl list-unit-files --type=service; systemctl list-units --type=service --all; systemctl show <units>' collect_services
+
+# Prints one scheduled task.
+task_record() {
+    json_record \
+        source "$(json_string "$1")" \
+        path "$(json_string_or_null "$2")" \
+        name "$(json_string_or_null "$3")" \
+        state "$(json_string_or_null "$4")" \
+        run_as "$(json_string_or_null "$5")" \
+        schedule "$(json_string_or_null "$6")" \
+        command "$(json_string_or_null "$7")"
+}
+
+# Prints the jobs of a crontab. System crontabs (/etc/crontab, /etc/cron.d)
+# have a user field; a user's crontab runs as its owner, given as $2.
+parse_crontab() {
+    local file=$1 owner=${2:-} line schedule run_as command f1 f2 f3 f4 f5 rest
+    if [[ ! -r $file ]]; then
+        artifact_warning "Could not read $file: permission denied"
+        return
+    fi
+    while IFS= read -r line || [[ -n $line ]]; do
+        line=${line#"${line%%[![:space:]]*}"}
+        [[ -z $line || $line == '#'* ]] && continue
+        # Environment settings, e.g. PATH=/usr/bin or MAILTO="".
+        [[ $line =~ ^[A-Za-z_][A-Za-z0-9_]*[[:space:]]*= ]] && continue
+        if [[ $line == @* ]]; then
+            read -r f1 rest <<< "$line"
+            schedule=$f1
+        else
+            read -r f1 f2 f3 f4 f5 rest <<< "$line"
+            schedule="$f1 $f2 $f3 $f4 $f5"
+        fi
+        if [[ -n $owner ]]; then
+            run_as=$owner command=$rest
+        else
+            read -r run_as command <<< "$rest"
+        fi
+        task_record crontab "$file" '' '' "$run_as" "$schedule" "$command"
+    done < "$file"
+}
+
+collect_scheduled_tasks() {
+    local file dir period unit key value line last
+    local id unit_triggered state fragment calendar monotonic
+
+    [[ -f /etc/crontab ]] && parse_crontab /etc/crontab
+    for file in /etc/cron.d/*; do
+        [[ -f $file ]] && parse_crontab "$file"
+    done
+    # Users' crontabs: /var/spool/cron/crontabs on Debian, /var/spool/cron
+    # on Red Hat. Only root can open these folders.
+    for dir in /var/spool/cron/crontabs /var/spool/cron; do
+        [[ -d $dir ]] && can_enter "$dir" || continue
+        for file in "$dir"/*; do
+            [[ -f $file ]] && parse_crontab "$file" "${file##*/}"
+        done
+    done
+    # Scripts run by run-parts: the file itself is the job.
+    for period in hourly daily weekly monthly; do
+        for file in "/etc/cron.$period"/*; do
+            [[ -f $file && ${file##*/} != .placeholder ]] || continue
+            task_record cron_script "$file" "${file##*/}" '' root "$period" "$file"
+        done
+    done
+
+    # at jobs: /var/spool/cron/atjobs on Debian, /var/spool/at on Red Hat.
+    # Each job is a shell script; its command is the last line.
+    for dir in /var/spool/cron/atjobs /var/spool/at; do
+        [[ -d $dir ]] && can_enter "$dir" || continue
+        for file in "$dir"/*; do
+            [[ -f $file && ${file##*/} != .SEQ ]] || continue
+            if [[ ! -r $file ]]; then
+                artifact_warning "Could not read $file: permission denied"
+                continue
+            fi
+            last=''
+            while IFS= read -r line || [[ -n $line ]]; do
+                [[ -n ${line//[[:space:]]/} ]] && last=$line
+            done < "$file"
+            task_record at_job "$file" "${file##*/}" '' "$(stat -c %U -- "$file" 2> /dev/null)" '' "$last"
+        done
+    done
+
+    command -v systemctl > /dev/null 2>&1 || return 0
+    local -a timers=()
+    while read -r unit; do
+        [[ $unit == *.timer && $unit != *@.timer ]] && timers+=("$unit")
+    done < <(list_systemd_units systemctl list-unit-files --type=timer --no-legend --no-pager)
+    ((${#timers[@]})) || return 0
+
+    emit_timer() {
+        [[ -n $id ]] || return 0
+        local schedule
+        schedule=$(systemd_property_parts "$calendar" 'OnCalendar' with_key)
+        monotonic=$(systemd_property_parts "$monotonic" 'On[A-Za-z]+Sec' with_key)
+        [[ -n $monotonic ]] && schedule+="${schedule:+ ; }$monotonic"
+        task_record systemd_timer "$fragment" "$id" "$state" '' "$schedule" "$unit_triggered"
+    }
+    reset_timer() {
+        id='' unit_triggered='' state='' fragment='' calendar='' monotonic=''
+    }
+    reset_timer
+    while IFS='=' read -r key value; do
+        case $key in
+            '') emit_timer; reset_timer ;;
+            Id) id=$value ;;
+            # The service the timer starts: see the services artifact.
+            Unit) unit_triggered=$value ;;
+            ActiveState) state=$value ;;
+            FragmentPath) fragment=$value ;;
+            TimersCalendar) calendar+=" $value" ;;
+            TimersMonotonic) monotonic+=" $value" ;;
+        esac
+    done < <(systemctl show --no-pager -p Id -p Unit -p ActiveState -p FragmentPath \
+        -p TimersCalendar -p TimersMonotonic -- "${timers[@]}")
+    emit_timer
+}
+save_artifact scheduled_tasks persistence 'read crontabs (/etc/crontab, /etc/cron.d, /var/spool/cron), /etc/cron.{hourly,daily,weekly,monthly}, at spool; systemctl show <timers>' collect_scheduled_tasks
+
+# Files bigger than this are listed without their content.
+readonly MAX_CONTENT_BYTES=65536
+
+# Prints one autostart file: its hash and date, and its content, since an
+# attacker's line is usually appended to an existing file.
+autostart_record() {
+    local location=$1 file=$2 value sha256 size mtime content='' line
+    [[ -f $file ]] || return 0
+    if [[ ! -r $file ]]; then
+        artifact_warning "Could not read $file: permission denied"
+        return 0
+    fi
+    sha256=$(sha256_of "$file" 2> /dev/null)
+    read -r size mtime < <(stat -c '%s %Y' -- "$file" 2> /dev/null)
+    ((${size:-0} <= MAX_CONTENT_BYTES)) && content=$(< "$file")
+    # For a desktop entry, the command it runs.
+    value=$file
+    if [[ $file == *.desktop ]]; then
+        while IFS= read -r line; do
+            if [[ $line == Exec=* ]]; then value=${line#Exec=}; break; fi
+        done < "$file"
+    fi
+    json_record \
+        location "$(json_string "$location")" \
+        name "$(json_string "${file##*/}")" \
+        value "$(json_string "$value")" \
+        sha256 "$(json_string_or_null "$sha256")" \
+        modified_utc "$(json_string_or_null "$(epoch_to_utc "$mtime")")" \
+        content "$(json_string_or_null "$content")"
+}
+
+collect_autostart_entries() {
+    local file user home dir
+    # Read by login shells, or by every interactive shell, of every user.
+    for file in /etc/profile /etc/bash.bashrc /etc/bashrc /etc/environment \
+        /etc/zsh/zshenv /etc/zsh/zprofile /etc/zsh/zshrc /etc/zsh/zlogin /etc/rc.local; do
+        autostart_record "${file%/*}" "$file"
+    done
+    for file in /etc/profile.d/*; do
+        autostart_record /etc/profile.d "$file"
+    done
+    # Desktop sessions start these at logon.
+    for file in /etc/xdg/autostart/*.desktop; do
+        autostart_record /etc/xdg/autostart "$file"
+    done
+
+    while IFS=$'\t' read -r user home; do
+        can_enter "$home" || continue
+        for file in .profile .bash_profile .bash_login .bashrc .bash_logout \
+            .zshenv .zprofile .zshrc .zlogin; do
+            autostart_record "$home" "$home/$file"
+        done
+        dir="$home/.config/autostart"
+        [[ -d $dir ]] && can_enter "$dir" || continue
+        for file in "$dir"/*.desktop; do
+            autostart_record "$dir" "$file"
+        done
+    done < <(list_homes)
+}
+save_artifact autostart_entries persistence 'read /etc/profile, /etc/profile.d, /etc/bash.bashrc, /etc/zsh, /etc/rc.local, xdg autostart, and shell startup files in each home' collect_autostart_entries
+
+collect_preload_hooks() {
+    local file line
+    # Libraries listed in /etc/ld.so.preload are loaded into every
+    # dynamically linked program, as root too: a classic rootkit hook.
+    file=/etc/ld.so.preload
+    if [[ -e $file && ! -r $file ]]; then
+        artifact_warning "Could not read $file: permission denied"
+    elif [[ -f $file ]]; then
+        while IFS= read -r line || [[ -n $line ]]; do
+            [[ -z ${line//[[:space:]]/} || $line == '#'* ]] && continue
+            json_record \
+                location "$(json_string "$file")" \
+                name '"ld.so.preload"' \
+                value "$(json_string "$line")"
+        done < "$file"
+    fi
+    # The same through the environment of every session.
+    file=/etc/environment
+    if [[ -r $file ]]; then
+        while IFS= read -r line || [[ -n $line ]]; do
+            [[ $line =~ ^[[:space:]]*(export[[:space:]]+)?(LD_PRELOAD|LD_LIBRARY_PATH)= ]] || continue
+            json_record \
+                location "$(json_string "$file")" \
+                name "$(json_string "${BASH_REMATCH[2]}")" \
+                value "$(json_string "$line")"
+        done < "$file"
+    fi
+}
+save_artifact preload_hooks persistence 'read /etc/ld.so.preload; LD_PRELOAD and LD_LIBRARY_PATH in /etc/environment' collect_preload_hooks
+
+collect_local_users() {
+    local name password uid gid gecos home shell last_change
+    local state changed
+    local -A password_by_name=() change_by_name=()
+    local shadow_readable=false
+    # Only root can read /etc/shadow.
+    if [[ -r /etc/shadow ]]; then
+        shadow_readable=true
+        while IFS=: read -r name password last_change _; do
+            password_by_name[$name]=$password
+            change_by_name[$name]=$last_change
+        done < /etc/shadow
+    fi
+
+    # /etc/passwd, not getent: local accounts only, like Get-LocalUser.
+    while IFS=: read -r name _ uid gid gecos home shell; do
+        [[ -n $name ]] || continue
+        state='' changed=''
+        if [[ $shadow_readable == true ]]; then
+            password=${password_by_name[$name]-}
+            # "!" or "*" first: no password login. Empty: no password needed.
+            case $password in
+                '') state='empty' ;;
+                '!'* | '*'*) state='locked' ;;
+                *) state='set' ;;
+            esac
+            # Days since the epoch; 0 forces a change at next logon.
+            last_change=${change_by_name[$name]-}
+            if [[ $last_change =~ ^[0-9]+$ ]] && ((last_change > 0)); then
+                changed=$(epoch_to_utc "$((last_change * 86400))")
+            fi
+        fi
+        json_record \
+            name "$(json_string "$name")" \
+            uid "$(json_number "$uid")" \
+            gid "$(json_number "$gid")" \
+            description "$(json_string_or_null "$gecos")" \
+            home "$(json_string_or_null "$home")" \
+            shell "$(json_string_or_null "$shell")" \
+            password_state "$(json_string_or_null "$state")" \
+            password_last_set_utc "$(json_string_or_null "$changed")" \
+            source '"local"'
+    done < /etc/passwd
+}
+save_artifact local_users accounts 'read /etc/passwd, /etc/shadow' collect_local_users
+
+collect_privileged_members() {
+    local group gid members member name primary_gid file line
+    local -a list
+    # Members of these groups can become root: sudo (Debian), wheel (Red
+    # Hat), admin (old Ubuntu), and docker and lxd, which give root through
+    # a container.
+    local -A privileged=([root]=1 [sudo]=1 [wheel]=1 [admin]=1 [docker]=1 [lxd]=1)
+    local -A gid_of=()
+
+    while IFS=: read -r group _ gid members; do
+        [[ -n ${privileged[$group]:-} ]] || continue
+        gid_of[$gid]=$group
+        IFS=',' read -r -a list <<< "$members"
+        for member in "${list[@]}"; do
+            [[ -n $member ]] || continue
+            json_record \
+                group "$(json_string "$group")" \
+                gid "$(json_number "$gid")" \
+                member "$(json_string "$member")" \
+                member_type '"user"' \
+                rule null \
+                source '"/etc/group"'
+        done
+    done < /etc/group
+
+    # Accounts whose primary group is privileged are not listed in
+    # /etc/group.
+    while IFS=: read -r name _ _ primary_gid _; do
+        group=${gid_of[$primary_gid]:-}
+        [[ -n $group ]] || continue
+        json_record \
+            group "$(json_string "$group")" \
+            gid "$(json_number "$primary_gid")" \
+            member "$(json_string "$name")" \
+            member_type '"user"' \
+            rule null \
+            source '"/etc/passwd (primary group)"'
+    done < /etc/passwd
+
+    # sudo rules, readable by root only. "#include" and "#includedir" are
+    # directives, not comments.
+    for file in /etc/sudoers /etc/sudoers.d/*; do
+        [[ -e $file ]] || continue
+        if [[ ! -r $file ]]; then
+            artifact_warning "Could not read $file: permission denied"
+            continue
+        fi
+        [[ -f $file ]] || continue
+        while IFS= read -r line || [[ -n $line ]]; do
+            line=${line#"${line%%[![:space:]]*}"}
+            [[ -z $line || $line == Defaults* ]] && continue
+            [[ $line == '#'* && $line != '#include'* ]] && continue
+            json_record \
+                group null \
+                gid null \
+                member null \
+                member_type '"sudoers_rule"' \
+                rule "$(json_string "$line")" \
+                source "$(json_string "$file")"
+        done < "$file"
+    done
+}
+save_artifact privileged_members accounts 'read /etc/group (root, sudo, wheel, admin, docker, lxd), /etc/passwd, /etc/sudoers, /etc/sudoers.d' collect_privileged_members
+
+collect_ssh_authorized_keys() {
+    local user home file line line_number
+    while IFS=$'\t' read -r user home; do
+        can_enter "$home" && can_enter "$home/.ssh" || continue
+        # authorized_keys2 is deprecated but still read by default on some
+        # distributions.
+        for file in "$home/.ssh/authorized_keys" "$home/.ssh/authorized_keys2"; do
+            [[ -e $file ]] || continue
+            if [[ ! -r $file ]]; then
+                artifact_warning "Could not read $file: permission denied"
+                continue
+            fi
+            line_number=0
+            while IFS= read -r line || [[ -n $line ]]; do
+                line_number=$((line_number + 1))
+                [[ -z ${line//[[:space:]]/} || $line =~ ^[[:space:]]*# ]] && continue
+                json_record \
+                    path "$(json_string "$file")" \
+                    line_number "$line_number" \
+                    key "$(json_string "$line")"
+            done < "$file"
+        done
+    done < <(list_homes)
+}
+save_artifact ssh_authorized_keys accounts 'read ~/.ssh/authorized_keys, ~/.ssh/authorized_keys2 in each home' collect_ssh_authorized_keys
+
 log_line INFO 'Collection finished'
 write_manifest "$(utc_now)"
 printf '%s\n' "$COLLECTION_ROOT"
